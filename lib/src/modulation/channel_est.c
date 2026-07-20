@@ -1,5 +1,6 @@
 #include "channel_est.h"
 #include <string.h>
+#include <math.h>
 
 /* 复数除法: a / b = a * conj(b) / |b|² */
 static atcp_complex_t cdiv(atcp_complex_t a, atcp_complex_t b)
@@ -100,4 +101,82 @@ atcp_status_t atcp_channel_update(atcp_complex_t *H, const atcp_complex_t *rx_pi
     }
 
     return ATCP_OK;
+}
+
+atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size)
+{
+    if (!H || n_subs <= 0)
+        return ATCP_ERR_INVALID_PARAM;
+    if (window_size <= 1)
+        return ATCP_OK; /* 无需平滑 */
+
+    /* 确保窗口为奇数 */
+    if (window_size % 2 == 0) window_size++;
+    if (window_size > n_subs) window_size = n_subs | 1; /* 不超过子载波数 */
+    if (window_size <= 1) return ATCP_OK;
+
+    int half = window_size / 2;
+    float inv_w = 1.0f / (float)window_size;
+
+    /* 使用临时缓冲区避免原地覆盖 */
+    atcp_complex_t tmp[256];
+    if (n_subs > 256) return ATCP_ERR_INVALID_PARAM;
+
+    for (int k = 0; k < n_subs; k++) {
+        float sum_re = 0.0f, sum_im = 0.0f;
+        int count = 0;
+        for (int j = -half; j <= half; j++) {
+            int idx = k + j;
+            if (idx >= 0 && idx < n_subs) {
+                sum_re += H[idx].re;
+                sum_im += H[idx].im;
+                count++;
+            }
+        }
+        tmp[k].re = sum_re / (float)count;
+        tmp[k].im = sum_im / (float)count;
+    }
+
+    memcpy(H, tmp, sizeof(atcp_complex_t) * (size_t)n_subs);
+    (void)inv_w;
+    return ATCP_OK;
+}
+
+float atcp_channel_estimate_snr(const atcp_complex_t *rx_train, const atcp_complex_t *tx_train,
+                                const atcp_complex_t *H, int n_subs)
+{
+    if (!rx_train || !tx_train || !H || n_subs <= 0)
+        return -100.0f;
+
+    /* 计算信号功率和噪声功率
+     * 均衡后的理想符号: tx_train[k]
+     * 实际均衡后: rx_train[k] / H[k]
+     * 误差 = 均衡后 - 理想
+     * SNR = 信号功率 / 噪声功率 */
+    float signal_power = 0.0f;
+    float noise_power = 0.0f;
+
+    for (int k = 0; k < n_subs; k++) {
+        float h_abs2 = H[k].re * H[k].re + H[k].im * H[k].im;
+        if (h_abs2 < 1e-12f) continue;
+
+        /* 均衡后的符号 */
+        atcp_complex_t eq = cdiv(rx_train[k], H[k]);
+
+        /* 信号功率: |tx_train|^2 */
+        float sig = tx_train[k].re * tx_train[k].re + tx_train[k].im * tx_train[k].im;
+        signal_power += sig;
+
+        /* 误差功率 */
+        float err_re = eq.re - tx_train[k].re;
+        float err_im = eq.im - tx_train[k].im;
+        noise_power += err_re * err_re + err_im * err_im;
+    }
+
+    if (noise_power < 1e-15f) {
+        return 60.0f; /* 几乎无噪声，返回最大 SNR */
+    }
+
+    float snr_linear = signal_power / noise_power;
+    return 10.0f * log10f(snr_linear);
 }

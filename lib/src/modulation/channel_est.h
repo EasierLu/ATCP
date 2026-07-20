@@ -21,4 +21,16 @@ atcp_status_t atcp_channel_equalize(const atcp_complex_t *rx_data, const atcp_co
 atcp_status_t atcp_channel_update(atcp_complex_t *H, const atcp_complex_t *rx_pilot,
                               const atcp_complex_t *tx_pilot, int n_subs, float alpha);
 
+/* 信道响应平滑：对 H(k) 进行滑动窗口平均，减少噪声影响
+ * window_size: 平滑窗口大小（奇数化，最小1） */
+atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size);
+
+/* SNR估算：基于训练符号的误差向量幅度(EVM)
+ * rx_train: 接收训练符号
+ * tx_train: 发送训练符号参考
+ * H: 信道估计
+ * 返回: SNR(dB)，负值表示质量极差 */
+float atcp_channel_estimate_snr(const atcp_complex_t *rx_train, const atcp_complex_t *tx_train,
+                                const atcp_complex_t *H, int n_subs);
+
 #endif

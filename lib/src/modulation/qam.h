@@ -2,6 +2,9 @@
 #define ATCP_QAM_H
 #include "../../include/atcp/types.h"
 
+/* 初始化 QAM 星座查找表（应在 atcp_create 时调用一次） */
+void atcp_qam_init_tables(void);
+
 /* 返回每符号比特数：4->2, 16->4, 64->6, 256->8 */
 int atcp_qam_bits_per_symbol(int order);
 
