@@ -59,6 +59,7 @@ typedef enum {
     ATCP_STATE_CONNECTED,
     ATCP_STATE_DISCONNECTING,
     ATCP_STATE_DISCONNECTED,
+    ATCP_STATE_RECONNECTING,   /* 自动重连中 */
 } atcp_state_t;
 
 /* 帧类型 */
@@ -68,6 +69,7 @@ typedef enum {
     ATCP_FRAME_HANDSHAKE = 0x03,
     ATCP_FRAME_HEARTBEAT = 0x04,
     ATCP_FRAME_EOS = 0x05,
+    ATCP_FRAME_RATE_CHANGE = 0x06,  /* 速率变更控制帧 */
 } atcp_frame_type_t;
 
 /* 传输模式 */
@@ -80,11 +82,18 @@ typedef enum {
 typedef struct {
     float ber;                /* 误码率 */
     float snr_db;             /* 信噪比(dB) */
+    float snr_ema;            /* SNR指数移动平均 */
     float throughput_bps;     /* 有效吞吐率(bps) */
+    float rtt_ms_avg;         /* 平均往返时延(ms) */
     uint32_t frames_sent;
     uint32_t frames_received;
     uint32_t retransmit_count;
     uint32_t ack_miss_count;
+    uint32_t consecutive_crc_fail;  /* 连续CRC失败计数 */
+    uint32_t reconnect_count;       /* 重连次数 */
+    uint32_t link_uptime_ms;        /* 连接持续时间 */
+    int qam_order_current;          /* 当前使用的调制阶数 */
+    int link_quality_score;         /* 链路质量评分(0-100) */
 } atcp_stats_t;
 
 #endif /* ATCP_TYPES_H */
