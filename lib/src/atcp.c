@@ -706,6 +706,9 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
 
     /* === 1. 音频输入 === */
     int symbol_samples = atcp_ofdm_symbol_samples(cfg);
+    /* 防御：确保 audio_in_len 落在 [0, audio_buf_size]，避免负偏移/超额 space 造成越界写 */
+    if (inst->audio_in_len < 0) inst->audio_in_len = 0;
+    if (inst->audio_in_len > inst->audio_buf_size) inst->audio_in_len = inst->audio_buf_size;
     int space = inst->audio_buf_size - inst->audio_in_len;
     if (space > 0 && inst->platform.audio_read) {
         int got = inst->platform.audio_read(&inst->audio_in_buf[inst->audio_in_len], space, 1, inst->platform.user_data);
@@ -805,6 +808,10 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             }
 
             if (frame_ok) {
+                /* 防御：demod_end 可能因 skip_end 或 frame_offset(全局坐标) 超过当前缓冲长度；
+                 * 若不钳制，remaining 会为负 → audio_in_len 变负 → 下次 audio_read 以负偏移越界写堆并崩溃。 */
+                if (demod_end < 0) demod_end = 0;
+                if (demod_end > inst->audio_in_len) demod_end = inst->audio_in_len;
                 int remaining = inst->audio_in_len - demod_end;
                 if (remaining > 0) memmove(inst->audio_in_buf, &inst->audio_in_buf[demod_end], (size_t)remaining * sizeof(float));
                 inst->audio_in_len = remaining;
