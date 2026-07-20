@@ -1,6 +1,7 @@
 /*
  * ATCP - 公开API实现（集成层）
  * 封装所有底层模块为统一接口
+ * 增强: 自动重连、自适应调制、链路质量监控、性能优化
  */
 
 #include "../include/atcp/atcp.h"
@@ -35,6 +36,38 @@
 #endif
 
 /* ================================================================
+ * 比特展开/打包查找表
+ * ================================================================ */
+static uint8_t s_bit_expand[256][8];
+static int s_bit_tables_ready = 0;
+
+static void init_bit_tables(void)
+{
+    if (s_bit_tables_ready) return;
+    for (int v = 0; v < 256; v++) {
+        for (int b = 0; b < 8; b++) {
+            s_bit_expand[v][b] = (uint8_t)((v >> (7 - b)) & 1);
+        }
+    }
+    s_bit_tables_ready = 1;
+}
+
+/* ================================================================
+ * 自适应调制 SNR 阈值
+ * ================================================================ */
+#define SNR_THRESHOLD_QAM256  25.0f
+#define SNR_THRESHOLD_QAM64   18.0f
+#define SNR_THRESHOLD_QAM16   12.0f
+#define SNR_THRESHOLD_QPSK     6.0f
+
+/* 链路质量监控阈值 */
+#define CRC_FAIL_DEGRADE_THRESHOLD  5   /* 连续CRC失败N次后降级 */
+#define CRC_FAIL_RECONNECT_THRESHOLD 15 /* 连续CRC失败N次后重连 */
+#define SUCCESS_UPGRADE_THRESHOLD   20  /* 连续成功N帧后尝试升阶 */
+#define SNR_EMA_ALPHA              0.2f /* SNR EMA 平滑系数 */
+#define ACK_DELAY_THRESHOLD          3  /* 延迟ACK：累计N帧或遇LAST_BLOCK才发送 */
+
+/* ================================================================
  * 内部实例结构
  * ================================================================ */
 
@@ -45,7 +78,7 @@ struct atcp_instance {
 
     /* 连接状态 */
     atcp_state_t state;
-    atcp_bool_t is_initiator;  /* 是否为主动连接方 */
+    atcp_bool_t is_initiator;
 
     /* 各层状态 */
     atcp_rs_t rs;
@@ -57,29 +90,51 @@ struct atcp_instance {
     atcp_arq_receiver_t arq_receiver;
     atcp_ack_dedup_t ack_dedup;
 
+    /* FFT plan（预计算旋转因子） */
+    atcp_fft_plan_t fft_plan;
+
     /* 信道状态 */
-    atcp_complex_t channel_h[256];  /* 信道估计（最大子载波数） */
+    atcp_complex_t channel_h[256];
     atcp_bool_t channel_valid;
 
     /* 发送缓冲区 */
-    uint8_t tx_data_buf[4096];
+    uint8_t tx_data_buf[8192];
     int tx_data_len;
     int tx_data_pos;
     uint16_t tx_seq;
 
     /* 接收缓冲区 */
-    uint8_t rx_data_buf[4096];
+    uint8_t rx_data_buf[8192];
     int rx_data_len;
     int rx_data_pos;
 
-    /* 音频I/O缓冲区（动态分配，大小由配置参数决定） */
+    /* 音频I/O缓冲区 */
     float *audio_in_buf;
     float *audio_out_buf;
-    int audio_buf_size;    /* 每个缓冲区的 float 元素数 */
-    int audio_in_len;      /* 输入累积缓冲区已用长度 */
-    int audio_in_sync_pos; /* 已送入 frame_sync 的位置 */
+    int audio_buf_size;
+    int audio_in_len;
+    int audio_in_sync_pos;
     int audio_out_len;
     int audio_out_pos;
+
+    /* 训练符号缓存 */
+    float train_time_cache[1024];
+    int train_time_len;
+
+    /* 自动重连 */
+    int reconnect_attempts;
+    uint32_t reconnect_timer;
+    atcp_bool_t auto_reconnect;
+
+    /* 自适应调制 */
+    int current_qam_order;    /* 当前使用的QAM阶数 */
+    int consecutive_success;  /* 连续成功帧计数 */
+    int pending_rate_notify;  /* 待通知对端的新QAM阶数（0=无），降阶时设置 */
+
+    /* 链路质量监控 */
+    float snr_ema;
+    uint32_t connect_time_ms; /* 连接建立时间 */
+    uint32_t total_rx_bytes;  /* 累计交付应用层的字节数（用于吞吐率） */
 
     /* 统计 */
     atcp_stats_t stats;
@@ -88,39 +143,87 @@ struct atcp_instance {
 /* ================================================================
  * 音频缓冲区大小计算
  * ================================================================ */
-
-/* 根据配置参数计算所需音频缓冲区大小（单位: float 个数）
- *
- * audio_out_buf（交错双声道）:
- *   total = (n_train + n_data_symbols) * symbol_samples * 2
- *   其中 n_data_symbols = ceil(rs_block_bytes * 8 / (bps * n_subs))
- *   bps 取最小 QAM 阶数(QPSK=2)，确保最坏情况（握手阶段）也能容纳
- *
- * audio_in_buf（单声道）:
- *   需容纳完整帧: (n_train + n_data_symbols) * symbol_samples
- *   为安全起见与 audio_out_buf 等大
- */
 static int calc_audio_buf_size(const atcp_config_t *cfg)
 {
     int symbol_samples = cfg->n_fft + cfg->cp_len;
     int n_subs = cfg->sub_high - cfg->sub_low + 1;
     if (n_subs <= 0) n_subs = 1;
 
-    /* 握手阶段用 QPSK(bps=2)，这是最低效率、需要最多 OFDM 符号的情况 */
     int bps = 2;  /* QPSK */
-    int rs_block = 255;  /* RS(255, 255-rs_nsym) 的编码块大小 */
+    int rs_block = 255;
     int total_bits = rs_block * 8;
-    int symbols_per_ofdm = n_subs;  /* 每个 OFDM 符号承载的 QAM 符号数 */
+    int symbols_per_ofdm = n_subs;
     int bits_per_ofdm = symbols_per_ofdm * bps;
     int n_data = (total_bits + bits_per_ofdm - 1) / bits_per_ofdm;
 
     int total_symbols = cfg->n_train + n_data;
-
-    /* audio_out_buf 是交错双声道，乘 2 */
     int out_size = total_symbols * symbol_samples * 2;
-
-    /* audio_in_buf 是单声道，但为简化统一使用同一大小 */
     return out_size;
+}
+
+/* ================================================================
+ * 自适应调制辅助
+ * ================================================================ */
+static int snr_to_qam_order(float snr_db, float margin)
+{
+    float effective = snr_db - margin;
+    if (effective >= SNR_THRESHOLD_QAM256) return 256;
+    if (effective >= SNR_THRESHOLD_QAM64)  return 64;
+    if (effective >= SNR_THRESHOLD_QAM16)  return 16;
+    return 4; /* QPSK */
+}
+
+static int qam_order_downgrade(int order)
+{
+    if (order >= 256) return 64;
+    if (order >= 64)  return 16;
+    if (order >= 16)  return 4;
+    return 4;
+}
+
+static int qam_order_upgrade(int order)
+{
+    if (order <= 4)   return 16;
+    if (order <= 16)  return 64;
+    if (order <= 64)  return 256;
+    return 256;
+}
+
+/* 基于 SNR 的估计误码率（分档近似，与握手 Phase3 评估一致） */
+static float estimate_ber_from_snr(float snr_db)
+{
+    if (snr_db >= 25.0f) return 1e-6f;
+    if (snr_db >= 18.0f) return 1e-5f;
+    if (snr_db >= 12.0f) return 1e-4f;
+    if (snr_db >= 6.0f)  return 1e-2f;
+    return 5e-2f;
+}
+
+/* 计算链路质量评分(0-100) */
+static int calc_link_quality(const atcp_instance_t *inst)
+{
+    int score = 100;
+    /* SNR 贡献 (0-50分) */
+    if (inst->snr_ema < 6.0f) score -= 50;
+    else if (inst->snr_ema < 12.0f) score -= 30;
+    else if (inst->snr_ema < 18.0f) score -= 15;
+    else if (inst->snr_ema < 25.0f) score -= 5;
+
+    /* 重传率贡献 (0-30分) */
+    uint32_t total = inst->stats.frames_sent + inst->stats.retransmit_count;
+    if (total > 0) {
+        float retx_ratio = (float)inst->stats.retransmit_count / (float)total;
+        score -= (int)(retx_ratio * 30.0f);
+    }
+
+    /* CRC失败贡献 (0-20分) */
+    if (inst->stats.consecutive_crc_fail > 0) {
+        score -= (int)(inst->stats.consecutive_crc_fail * 2);
+    }
+
+    if (score < 0) score = 0;
+    if (score > 100) score = 100;
+    return score;
 }
 
 /* ================================================================
@@ -134,7 +237,7 @@ static atcp_status_t inst_encode_and_modulate(atcp_instance_t *inst,
 {
     atcp_status_t rc;
     const atcp_config_t *cfg = &inst->config;
-    int qam_order = use_qpsk ? 4 : cfg->qam_order;
+    int qam_order = use_qpsk ? 4 : inst->current_qam_order;
 
     /* 1. RS编码 */
     uint8_t coded[512];
@@ -142,13 +245,11 @@ static atcp_status_t inst_encode_and_modulate(atcp_instance_t *inst,
     rc = atcp_rs_encode_blocks(&inst->rs, payload, payload_len, coded, &coded_len);
     if (rc != ATCP_OK) return rc;
 
-    /* 2. 比特展开（字节 -> 比特） */
+    /* 2. 比特展开（查表法） */
     uint8_t bits[4096];
     int n_bits = coded_len * 8;
     for (int i = 0; i < coded_len; i++) {
-        for (int b = 7; b >= 0; b--) {
-            bits[i * 8 + (7 - b)] = (coded[i] >> b) & 1;
-        }
+        memcpy(&bits[i * 8], s_bit_expand[coded[i]], 8);
     }
 
     /* 3. QAM调制 */
@@ -163,18 +264,12 @@ static atcp_status_t inst_encode_and_modulate(atcp_instance_t *inst,
     int pos = 0;
     int audio_pos = 0;
 
-    /* 先输出训练符号 */
+    /* 先输出训练符号（使用缓存） */
     for (int t = 0; t < cfg->n_train; t++) {
-        float train_time[1024];
-        int train_len = 0;
-        rc = atcp_training_generate_ofdm(cfg, train_time, &train_len);
-        if (rc != ATCP_OK) return rc;
-
-        /* 差分编码并写入输出缓冲区 */
-        if (audio_pos + train_len * 2 > inst->audio_buf_size) break;
-        atcp_diff_encode_interleaved(train_time, train_len,
+        if (audio_pos + inst->train_time_len * 2 > inst->audio_buf_size) break;
+        atcp_diff_encode_interleaved(inst->train_time_cache, inst->train_time_len,
                                    &inst->audio_out_buf[audio_pos]);
-        audio_pos += train_len * 2;
+        audio_pos += inst->train_time_len * 2;
     }
 
     /* 数据OFDM符号 */
@@ -182,7 +277,6 @@ static atcp_status_t inst_encode_and_modulate(atcp_instance_t *inst,
         atcp_complex_t sym_buf[256];
         int chunk = (n_qam - pos < n_subs) ? (n_qam - pos) : n_subs;
         memcpy(sym_buf, &qam_symbols[pos], chunk * sizeof(atcp_complex_t));
-        /* 零填充剩余子载波 */
         for (int i = chunk; i < n_subs; i++) {
             sym_buf[i].re = 0.0f;
             sym_buf[i].im = 0.0f;
@@ -193,7 +287,6 @@ static atcp_status_t inst_encode_and_modulate(atcp_instance_t *inst,
         rc = atcp_ofdm_modulate(sym_buf, n_subs, cfg, time_out, &time_len);
         if (rc != ATCP_OK) return rc;
 
-        /* 差分编码 */
         if (audio_pos + time_len * 2 > inst->audio_buf_size) break;
         atcp_diff_encode_interleaved(time_out, time_len,
                                    &inst->audio_out_buf[audio_pos]);
@@ -206,13 +299,51 @@ static atcp_status_t inst_encode_and_modulate(atcp_instance_t *inst,
     return ATCP_OK;
 }
 
+/* 内部重置链路层状态（重连时使用） */
+static void inst_reset_link_state(atcp_instance_t *inst)
+{
+    atcp_frame_sync_reset(&inst->frame_sync);
+    atcp_agc_reset(&inst->agc);
+    atcp_heartbeatcp_reset(&inst->heartbeat);
+    atcp_arq_sender_reset(&inst->arq_sender);
+    atcp_arq_receiver_reset(&inst->arq_receiver);
+    atcp_ack_dedup_init(&inst->ack_dedup);
+    inst->channel_valid = ATCP_FALSE;
+    inst->audio_in_len = 0;
+    inst->audio_in_sync_pos = 0;
+    inst->audio_out_len = 0;
+    inst->audio_out_pos = 0;
+    inst->consecutive_success = 0;
+    inst->stats.consecutive_crc_fail = 0;
+    inst->pending_rate_notify = 0;
+}
+
+/* 发起重连握手 */
+static void inst_start_reconnect(atcp_instance_t *inst)
+{
+    inst_reset_link_state(inst);
+    inst->state = ATCP_STATE_CONNECTING;
+    inst->is_initiator = ATCP_TRUE;
+    atcp_handshake_init(&inst->handshake, &inst->config);
+
+    uint8_t hs_msg[256];
+    int hs_len = 0;
+    atcp_handshake_initiate(&inst->handshake, hs_msg, &hs_len);
+
+    uint8_t payload[300];
+    int payload_len = 0;
+    atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
+                            hs_msg, (uint16_t)hs_len, 0,
+                            payload, (int)sizeof(payload), &payload_len);
+    inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
+}
+
 /* 处理接收到的帧数据 */
 static void inst_process_received_frame(atcp_instance_t *inst,
                                         const atcp_frame_header_t *header,
                                         const uint8_t *data, int data_len,
                                         uint32_t now)
 {
-
     switch (header->type) {
     case ATCP_FRAME_HANDSHAKE: {
         uint8_t resp[256];
@@ -220,7 +351,6 @@ static void inst_process_received_frame(atcp_instance_t *inst,
         atcp_status_t rc = atcp_handshake_process(&inst->handshake, data, data_len,
                                               resp, &resp_len);
         if (rc == ATCP_OK && resp_len > 0) {
-            /* 构建帧并发送握手响应 */
             uint8_t payload[300];
             int payload_len = 0;
             atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
@@ -231,36 +361,40 @@ static void inst_process_received_frame(atcp_instance_t *inst,
         if (atcp_handshake_get_state(&inst->handshake) == ATCP_HS_CONNECTED) {
             inst->state = ATCP_STATE_CONNECTED;
             atcp_heartbeatcp_rx_update(&inst->heartbeat, now);
-            /* 用协商结果更新配置 */
             atcp_handshake_get_config(&inst->handshake, &inst->config);
+            inst->current_qam_order = inst->config.qam_order;
+            inst->connect_time_ms = now;
+            inst->reconnect_attempts = 0;
         }
         break;
     }
 
     case ATCP_FRAME_DATA: {
         atcp_heartbeatcp_rx_update(&inst->heartbeat, now);
+        atcp_heartbeatcp_set_active(&inst->heartbeat, 1);
         atcp_arq_receiver_process(&inst->arq_receiver, data, data_len, header->seq, header->flags);
 
-        /* 生成并发送ACK */
-        uint16_t ack_base = 0;
-        uint8_t bitmap = atcp_arq_receiver_generate_bitmap(&inst->arq_receiver, &ack_base);
-        atcp_ack_data_t ack_data;
-        ack_data.base_seq = ack_base;
-        ack_data.bitmap = bitmap;
-        uint8_t ack_buf[ATCP_ACK_DATA_SIZE];
-        int ack_len = 0;
-        atcp_ack_encode(&ack_data, ack_buf, &ack_len);
+        /* 延迟ACK：累计到阈值或遇LAST_BLOCK才发送，减少ACK帧开销 */
+        if (atcp_arq_receiver_should_ack(&inst->arq_receiver, ACK_DELAY_THRESHOLD)) {
+            uint16_t ack_base = 0;
+            uint8_t bitmap = atcp_arq_receiver_generate_bitmap(&inst->arq_receiver, &ack_base);
+            atcp_ack_data_t ack_data;
+            ack_data.base_seq = ack_base;
+            ack_data.bitmap = bitmap;
+            uint8_t ack_buf[ATCP_ACK_DATA_SIZE];
+            int ack_len = 0;
+            atcp_ack_encode(&ack_data, ack_buf, &ack_len);
 
-        uint8_t ack_payload[64];
-        int ack_payload_len = 0;
-        atcp_frame_build_payload(ATCP_FRAME_ACK, header->seq,
-                               ack_buf, (uint16_t)ack_len, 0,
-                               ack_payload, (int)sizeof(ack_payload), &ack_payload_len);
-        /* 连接后使用协商QAM，握手阶段用QPSK */
-        atcp_bool_t ack_qpsk = (inst->state == ATCP_STATE_CONNECTING) ? ATCP_TRUE : ATCP_FALSE;
-        inst_encode_and_modulate(inst, ack_payload, ack_payload_len, ack_qpsk);
+            uint8_t ack_payload[64];
+            int ack_payload_len = 0;
+            atcp_frame_build_payload(ATCP_FRAME_ACK, header->seq,
+                                   ack_buf, (uint16_t)ack_len, 0,
+                                   ack_payload, (int)sizeof(ack_payload), &ack_payload_len);
+            atcp_bool_t ack_qpsk = (inst->state == ATCP_STATE_CONNECTING) ? ATCP_TRUE : ATCP_FALSE;
+            inst_encode_and_modulate(inst, ack_payload, ack_payload_len, ack_qpsk);
+        }
 
-        /* 尝试提取有序数据到接收缓冲区（仅当缓冲区已被应用层读完时才提取，保证消息边界） */
+        /* 提取有序数据 */
         if (inst->rx_data_len == 0 && atcp_arq_receiver_has_complete(&inst->arq_receiver)) {
             uint8_t ordered[ATCP_ARQ_MAX_BLOCK_SIZE * ATCP_ARQ_MAX_WINDOW];
             int ordered_len = 0;
@@ -272,10 +406,13 @@ static void inst_process_received_frame(atcp_instance_t *inst,
                     memcpy(inst->rx_data_buf, ordered, copy);
                     inst->rx_data_len = copy;
                     inst->rx_data_pos = 0;
+                    inst->total_rx_bytes += (uint32_t)copy;
                 }
             }
         }
         inst->stats.frames_received++;
+        inst->consecutive_success++;
+        inst->stats.consecutive_crc_fail = 0;
         break;
     }
 
@@ -285,7 +422,7 @@ static void inst_process_received_frame(atcp_instance_t *inst,
         if (atcp_ack_decode(data, data_len, &ack_data) == ATCP_OK) {
             if (atcp_ack_dedup_check(&inst->ack_dedup, &ack_data)) {
                 atcp_arq_sender_process_ack(&inst->arq_sender,
-                                          ack_data.bitmap, ack_data.base_seq);
+                                          ack_data.bitmap, ack_data.base_seq, now);
             }
         }
         break;
@@ -295,9 +432,20 @@ static void inst_process_received_frame(atcp_instance_t *inst,
         atcp_heartbeatcp_rx_update(&inst->heartbeat, now);
         break;
 
+    case ATCP_FRAME_RATE_CHANGE: {
+        /* 对端通知速率变更 */
+        atcp_heartbeatcp_rx_update(&inst->heartbeat, now);
+        if (data_len >= 1) {
+            int new_order = (int)data[0];
+            if (new_order == 4 || new_order == 16 || new_order == 64 || new_order == 256) {
+                inst->current_qam_order = new_order;
+            }
+        }
+        break;
+    }
+
     case ATCP_FRAME_EOS:
         atcp_heartbeatcp_rx_update(&inst->heartbeat, now);
-        /* 流结束标志 */
         break;
 
     default:
@@ -313,18 +461,30 @@ atcp_instance_t *atcp_create(const atcp_config_t *config, const atcp_platform_t 
 {
     if (!platform) return NULL;
 
+    /* 初始化全局查找表 */
+    init_bit_tables();
+    atcp_qam_init_tables();
+
     atcp_instance_t *inst = (atcp_instance_t *)malloc(sizeof(atcp_instance_t));
     if (!inst) return NULL;
     memset(inst, 0, sizeof(atcp_instance_t));
 
-    /* 拷贝配置 */
     if (config) {
         inst->config = *config;
     } else {
         inst->config = atcp_config_default();
     }
 
-    /* 拷贝平台接口 */
+    /* 参数校验：子载波数不得超过内部固定缓冲区(256)，否则
+     * channel_h / 信道平滑 tmp / rx_train 等栈数组会溢出 */
+    {
+        int n_subs_chk = inst->config.sub_high - inst->config.sub_low + 1;
+        if (n_subs_chk <= 0 || n_subs_chk > 256) {
+            free(inst);
+            return NULL;
+        }
+    }
+
     inst->platform = *platform;
 
     /* 动态分配音频缓冲区 */
@@ -338,9 +498,18 @@ atcp_instance_t *atcp_create(const atcp_config_t *config, const atcp_platform_t 
         return NULL;
     }
 
+    /* 初始化FFT plan */
+    if (atcp_fft_init_plan(&inst->fft_plan, inst->config.n_fft) != ATCP_OK) {
+        free(inst->audio_in_buf);
+        free(inst->audio_out_buf);
+        free(inst);
+        return NULL;
+    }
+
     /* 初始化各层 */
     atcp_rs_init(&inst->rs, inst->config.rs_nsym);
     if (atcp_frame_sync_init(&inst->frame_sync, &inst->config) != ATCP_OK) {
+        atcp_fft_free_plan(&inst->fft_plan);
         free(inst->audio_in_buf);
         free(inst->audio_out_buf);
         free(inst);
@@ -357,9 +526,18 @@ atcp_instance_t *atcp_create(const atcp_config_t *config, const atcp_platform_t 
     atcp_ack_dedup_init(&inst->ack_dedup);
     atcp_crc32_init();
 
+    /* 预生成训练符号时域波形缓存 */
+    inst->train_time_len = 0;
+    atcp_training_generate_ofdm(&inst->config, inst->train_time_cache, &inst->train_time_len);
+
     inst->state = ATCP_STATE_IDLE;
     inst->channel_valid = ATCP_FALSE;
     inst->tx_seq = 0;
+    inst->current_qam_order = inst->config.qam_order;
+    inst->auto_reconnect = ATCP_TRUE;
+    inst->reconnect_attempts = 0;
+    inst->snr_ema = 30.0f; /* 初始假设良好 */
+    inst->consecutive_success = 0;
 
     return inst;
 }
@@ -368,6 +546,7 @@ void atcp_destroy(atcp_instance_t *inst)
 {
     if (!inst) return;
     atcp_frame_sync_free(&inst->frame_sync);
+    atcp_fft_free_plan(&inst->fft_plan);
     free(inst->audio_in_buf);
     free(inst->audio_out_buf);
     free(inst);
@@ -376,18 +555,17 @@ void atcp_destroy(atcp_instance_t *inst)
 atcp_status_t atcp_connect(atcp_instance_t *inst)
 {
     if (!inst) return ATCP_ERR_INVALID_PARAM;
-    if (inst->state != ATCP_STATE_IDLE) return ATCP_ERR_BUSY;
+    if (inst->state != ATCP_STATE_IDLE && inst->state != ATCP_STATE_DISCONNECTED)
+        return ATCP_ERR_BUSY;
 
     inst->is_initiator = ATCP_TRUE;
     atcp_handshake_init(&inst->handshake, &inst->config);
 
-    /* 生成Phase1消息 */
     uint8_t hs_msg[256];
     int hs_len = 0;
     atcp_status_t rc = atcp_handshake_initiate(&inst->handshake, hs_msg, &hs_len);
     if (rc != ATCP_OK) return rc;
 
-    /* 构建握手帧 */
     uint8_t payload[300];
     int payload_len = 0;
     rc = atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
@@ -395,18 +573,19 @@ atcp_status_t atcp_connect(atcp_instance_t *inst)
                                 payload, (int)sizeof(payload), &payload_len);
     if (rc != ATCP_OK) return rc;
 
-    /* 编码调制（使用QPSK低速模式） */
     rc = inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
     if (rc != ATCP_OK) return rc;
 
     inst->state = ATCP_STATE_CONNECTING;
+    inst->reconnect_attempts = 0;
     return ATCP_OK;
 }
 
 atcp_status_t atcp_accept(atcp_instance_t *inst)
 {
     if (!inst) return ATCP_ERR_INVALID_PARAM;
-    if (inst->state != ATCP_STATE_IDLE) return ATCP_ERR_BUSY;
+    if (inst->state != ATCP_STATE_IDLE && inst->state != ATCP_STATE_DISCONNECTED)
+        return ATCP_ERR_BUSY;
 
     inst->is_initiator = ATCP_FALSE;
     atcp_handshake_init(&inst->handshake, &inst->config);
@@ -419,26 +598,32 @@ atcp_status_t atcp_disconnect(atcp_instance_t *inst)
     if (!inst) return ATCP_ERR_INVALID_PARAM;
 
     inst->state = ATCP_STATE_DISCONNECTING;
-
-    /* 重置各层状态 */
-    atcp_frame_sync_reset(&inst->frame_sync);
-    atcp_agc_reset(&inst->agc);
-    atcp_heartbeatcp_reset(&inst->heartbeat);
-    atcp_arq_sender_reset(&inst->arq_sender);
-    atcp_arq_receiver_reset(&inst->arq_receiver);
-    atcp_ack_dedup_init(&inst->ack_dedup);
-
-    inst->channel_valid = ATCP_FALSE;
+    inst_reset_link_state(inst);
     inst->tx_data_len = 0;
     inst->tx_data_pos = 0;
     inst->rx_data_len = 0;
     inst->rx_data_pos = 0;
-    inst->audio_in_len = 0;
-    inst->audio_in_sync_pos = 0;
-    inst->audio_out_len = 0;
-    inst->audio_out_pos = 0;
-
     inst->state = ATCP_STATE_DISCONNECTED;
+    return ATCP_OK;
+}
+
+atcp_status_t atcp_reset(atcp_instance_t *inst)
+{
+    if (!inst) return ATCP_ERR_INVALID_PARAM;
+
+    inst_reset_link_state(inst);
+    inst->tx_data_len = 0;
+    inst->tx_data_pos = 0;
+    inst->rx_data_len = 0;
+    inst->rx_data_pos = 0;
+    inst->tx_seq = 0;
+    inst->reconnect_attempts = 0;
+    inst->current_qam_order = inst->config.qam_order;
+    inst->snr_ema = 30.0f;
+    inst->consecutive_success = 0;
+    inst->total_rx_bytes = 0;
+    memset(&inst->stats, 0, sizeof(inst->stats));
+    inst->state = ATCP_STATE_IDLE;
     return ATCP_OK;
 }
 
@@ -447,7 +632,7 @@ atcp_status_t atcp_send(atcp_instance_t *inst, const uint8_t *data, size_t len)
     if (!inst || !data || len == 0) return ATCP_ERR_INVALID_PARAM;
     if (inst->state != ATCP_STATE_CONNECTED) return ATCP_ERR_NOT_CONNECTED;
     if (len > sizeof(inst->tx_data_buf)) return ATCP_ERR_BUFFER_FULL;
-    if (inst->tx_data_len > 0) return ATCP_ERR_BUSY;  /* 上次发送未完成 */
+    if (inst->tx_data_len > 0) return ATCP_ERR_BUSY;
 
     memcpy(inst->tx_data_buf, data, len);
     inst->tx_data_len = (int)len;
@@ -462,7 +647,6 @@ atcp_status_t atcp_recv(atcp_instance_t *inst, uint8_t *buf, size_t buf_len, siz
 
     *received = 0;
 
-    /* 若缓冲区已空，尝试从 ARQ 接收端提取下一条完整消息 */
     if (inst->rx_data_len == 0 && atcp_arq_receiver_has_complete(&inst->arq_receiver)) {
         uint8_t ordered[ATCP_ARQ_MAX_BLOCK_SIZE * ATCP_ARQ_MAX_WINDOW];
         int ordered_len = 0;
@@ -474,6 +658,7 @@ atcp_status_t atcp_recv(atcp_instance_t *inst, uint8_t *buf, size_t buf_len, siz
                 memcpy(inst->rx_data_buf, ordered, copy);
                 inst->rx_data_len = copy;
                 inst->rx_data_pos = 0;
+                inst->total_rx_bytes += (uint32_t)copy;
             }
         }
     }
@@ -486,7 +671,6 @@ atcp_status_t atcp_recv(atcp_instance_t *inst, uint8_t *buf, size_t buf_len, siz
     inst->rx_data_pos += copy;
     *received = (size_t)copy;
 
-    /* 如果全部读完，重置缓冲区 */
     if (inst->rx_data_pos >= inst->rx_data_len) {
         inst->rx_data_len = 0;
         inst->rx_data_pos = 0;
@@ -498,354 +682,286 @@ atcp_status_t atcp_recv(atcp_instance_t *inst, uint8_t *buf, size_t buf_len, siz
 atcp_status_t atcp_tick(atcp_instance_t *inst)
 {
     if (!inst) return ATCP_ERR_INVALID_PARAM;
-
     const atcp_config_t *cfg = &inst->config;
     uint32_t now = 0;
-    if (inst->platform.get_time_ms) {
+    if (inst->platform.get_time_ms)
         now = inst->platform.get_time_ms(inst->platform.user_data);
+
+    /* === 自动重连逻辑 === */
+    if (inst->state == ATCP_STATE_RECONNECTING) {
+        if (inst->reconnect_attempts >= inst->config.reconnect_max_attempts) {
+            inst->state = ATCP_STATE_DISCONNECTED;
+            return ATCP_ERR_TIMEOUT;
+        }
+        uint32_t backoff = (uint32_t)inst->config.reconnect_backoff_ms;
+        for (int i = 0; i < inst->reconnect_attempts && backoff < 60000; i++)
+            backoff *= 2;
+        if (now - inst->reconnect_timer >= backoff) {
+            inst->reconnect_attempts++;
+            inst->stats.reconnect_count++;
+            inst_start_reconnect(inst);
+        }
+        return ATCP_OK;
     }
 
-    /* === 1. 从平台读取音频采样（累积模式） === */
+    /* === 1. 音频输入 === */
     int symbol_samples = atcp_ofdm_symbol_samples(cfg);
     int space = inst->audio_buf_size - inst->audio_in_len;
     if (space > 0 && inst->platform.audio_read) {
-        int got = inst->platform.audio_read(
-            &inst->audio_in_buf[inst->audio_in_len], space, 1,
-            inst->platform.user_data);
-        if (got > space) got = space;  /* 防止回调返回值超出缓冲区剩余空间 */
+        int got = inst->platform.audio_read(&inst->audio_in_buf[inst->audio_in_len], space, 1, inst->platform.user_data);
+        if (got > space) got = space;
         if (got > 0) {
-            /* === 2. AGC处理（仅处理新数据） === */
-            atcp_agc_process(&inst->agc,
-                           &inst->audio_in_buf[inst->audio_in_len], got);
+            atcp_agc_process(&inst->agc, &inst->audio_in_buf[inst->audio_in_len], got);
             inst->audio_in_len += got;
         }
     }
 
-    /* === 3. 帧同步：将未处理的新数据送入 === */
-    if (!atcp_frame_sync_detected(&inst->frame_sync)
-        && inst->audio_in_sync_pos < inst->audio_in_len) {
-        atcp_frame_sync_feed_batch(
-            &inst->frame_sync,
-            &inst->audio_in_buf[inst->audio_in_sync_pos],
-            inst->audio_in_len - inst->audio_in_sync_pos);
+    /* === 2. 帧同步 === */
+    if (!atcp_frame_sync_detected(&inst->frame_sync) && inst->audio_in_sync_pos < inst->audio_in_len) {
+        atcp_frame_sync_feed_batch(&inst->frame_sync, &inst->audio_in_buf[inst->audio_in_sync_pos], inst->audio_in_len - inst->audio_in_sync_pos);
         inst->audio_in_sync_pos = inst->audio_in_len;
     }
 
-    /* === 4. 检测到帧 → 尝试解调 === */
+    /* === 3. 解调 === */
     if (atcp_frame_sync_detected(&inst->frame_sync)) {
         int n_subs = atcp_ofdm_num_subcarriers(cfg);
-        /* frame_offset 自上次 reset 以来的全局采样索引 = audio_in_buf 中的位置 */
         int frame_pos = inst->frame_sync.frame_offset;
         if (frame_pos < 0) frame_pos = 0;
-
-        /* 使用最后一个训练符号做信道估计（AGC 已稳定） */
         int train_offset = frame_pos + (cfg->n_train - 1) * symbol_samples;
         int data_offset  = frame_pos + cfg->n_train * symbol_samples;
 
-        /* 检查是否有足够数据做训练符号解调 */
         if (train_offset + symbol_samples <= inst->audio_in_len) {
             atcp_complex_t train_ref[256];
             atcp_training_generate(cfg->train_seed, n_subs, train_ref);
             atcp_complex_t rx_train[256];
-            atcp_ofdm_demodulate(&inst->audio_in_buf[train_offset], cfg,
-                               rx_train, n_subs);
+            atcp_ofdm_demodulate(&inst->audio_in_buf[train_offset], cfg, rx_train, n_subs);
             atcp_channel_estimate(rx_train, train_ref, n_subs, inst->channel_h);
+            atcp_channel_smooth(inst->channel_h, n_subs, cfg->window_size);
             inst->channel_valid = ATCP_TRUE;
 
-            /* 解调数据符号（仅解调当前帧期望的数据符号数） */
-            uint8_t bits[16384];
-            int total_bits = 0;
-            int demod_end = data_offset;
+            float snr_inst = atcp_channel_estimate_snr(rx_train, train_ref, inst->channel_h, n_subs);
+            inst->snr_ema = SNR_EMA_ALPHA * snr_inst + (1.0f - SNR_EMA_ALPHA) * inst->snr_ema;
+            inst->stats.snr_db = snr_inst;
+            inst->stats.snr_ema = inst->snr_ema;
 
-            /* 计算当前帧期望的数据 OFDM 符号数 */
-            int qam_cur = (inst->state == ATCP_STATE_CONNECTING) ? 4 : cfg->qam_order;
+            uint8_t bits[16384];
+            int total_bits = 0, demod_end = data_offset;
+            int qam_cur = (inst->state == ATCP_STATE_CONNECTING) ? 4 : inst->current_qam_order;
             int bps = 0;
             { int tmp = qam_cur; while (tmp > 1) { bps++; tmp >>= 1; } }
             if (bps < 1) bps = 1;
             int rs_block_bits = 255 * 8;
-            int qam_sym_needed = (rs_block_bits + bps - 1) / bps;
-            int n_data_expected = (qam_sym_needed + n_subs - 1) / n_subs;
+            int n_data_expected = ((rs_block_bits + bps - 1) / bps + n_subs - 1) / n_subs;
             int demod_count = 0;
 
-            while (demod_end + symbol_samples <= inst->audio_in_len
-                   && demod_count < n_data_expected) {
-                atcp_complex_t rx_data[256];
-                atcp_ofdm_demodulate(&inst->audio_in_buf[demod_end], cfg,
-                                   rx_data, n_subs);
-                atcp_complex_t eq_data[256];
-                if (inst->channel_valid) {
-                    atcp_channel_equalize(rx_data, inst->channel_h, n_subs, eq_data);
-                } else {
-                    memcpy(eq_data, rx_data, n_subs * sizeof(atcp_complex_t));
-                }
+            while (demod_end + symbol_samples <= inst->audio_in_len && demod_count < n_data_expected) {
+                atcp_complex_t rx_data[256], eq_data[256];
+                atcp_ofdm_demodulate(&inst->audio_in_buf[demod_end], cfg, rx_data, n_subs);
+                if (inst->channel_valid) atcp_channel_equalize(rx_data, inst->channel_h, n_subs, eq_data);
+                else memcpy(eq_data, rx_data, n_subs * sizeof(atcp_complex_t));
                 int n_bits = 0;
-                int qam_order = cfg->qam_order;
-                if (inst->state == ATCP_STATE_CONNECTING) qam_order = 4;
-                atcp_qam_demodulate(eq_data, n_subs, qam_order,
-                                   &bits[total_bits], &n_bits);
+                atcp_qam_demodulate(eq_data, n_subs, qam_cur, &bits[total_bits], &n_bits);
                 total_bits += n_bits;
                 demod_end += symbol_samples;
                 demod_count++;
             }
 
-            /* 尝试 RS 解码 */
             int frame_ok = 0;
             if (total_bits >= 8) {
-                int n_bytes = total_bits / 8;
-                n_bytes = (n_bytes / 255) * 255;
+                int n_bytes = (total_bits / 8 / 255) * 255;
                 if (n_bytes >= 255) {
                     uint8_t coded_bytes[2048];
                     for (int i = 0; i < n_bytes; i++) {
                         coded_bytes[i] = 0;
-                        for (int b = 0; b < 8; b++) {
-                            coded_bytes[i] |= (bits[i * 8 + b] & 1) << (7 - b);
-                        }
+                        for (int b = 0; b < 8; b++) coded_bytes[i] |= (bits[i*8+b]&1)<<(7-b);
                     }
-                    uint8_t decoded[512];
-                    int decoded_len = 0;
-                    atcp_status_t rc = atcp_rs_decode_blocks(&inst->rs, coded_bytes,
-                                                         n_bytes, decoded, &decoded_len);
+                    uint8_t decoded[512]; int decoded_len = 0;
+                    atcp_status_t rc = atcp_rs_decode_blocks(&inst->rs, coded_bytes, n_bytes, decoded, &decoded_len);
                     if (rc == ATCP_OK && decoded_len >= ATCP_FRAME_HEADER_SIZE) {
-                        atcp_frame_header_t header;
-                        uint8_t frame_data[512];
-                        int frame_data_len = 0;
-                        if (atcp_frame_parse_payload(decoded, decoded_len,
-                                                   &header, frame_data,
-                                                   &frame_data_len) == ATCP_OK) {
-                            inst_process_received_frame(inst, &header,
-                                                        frame_data, frame_data_len,
-                                                        now);
+                        atcp_frame_header_t header; uint8_t frame_data[512]; int frame_data_len = 0;
+                        if (atcp_frame_parse_payload(decoded, decoded_len, &header, frame_data, &frame_data_len) == ATCP_OK) {
+                            inst_process_received_frame(inst, &header, frame_data, frame_data_len, now);
                             frame_ok = 1;
                         }
                     }
                     if (!frame_ok) {
-                        /* RS解码失败 → 坏帧，尝试消耗整个帧（可能是 QPSK 编码的过渡帧） */
-                        /* QPSK 帧有 6 个数据符号，QAM-16 有 3 个。取较大值以确保完全跳过 */
-                        int qpsk_bps = 2;
-                        int qpsk_sym_needed = (rs_block_bits + qpsk_bps - 1) / qpsk_bps;
-                        int qpsk_data_expected = (qpsk_sym_needed + n_subs - 1) / n_subs;
-                        int max_data = (qpsk_data_expected > n_data_expected)
-                                     ? qpsk_data_expected : n_data_expected;
+                        inst->stats.consecutive_crc_fail++;
+                        inst->consecutive_success = 0;
+                        if (inst->stats.consecutive_crc_fail >= CRC_FAIL_DEGRADE_THRESHOLD && inst->current_qam_order > 4) {
+                            inst->current_qam_order = qam_order_downgrade(inst->current_qam_order);
+                            inst->pending_rate_notify = inst->current_qam_order; /* 降阶后通知对端 */
+                            inst->stats.consecutive_crc_fail = 0;
+                        }
+                        if (inst->stats.consecutive_crc_fail >= CRC_FAIL_RECONNECT_THRESHOLD && inst->state == ATCP_STATE_CONNECTED) {
+                            inst->state = ATCP_STATE_RECONNECTING; inst->reconnect_timer = now;
+                        }
+                        int qpsk_d = ((rs_block_bits+1)/2 + n_subs-1)/n_subs;
+                        int max_data = (qpsk_d > n_data_expected) ? qpsk_d : n_data_expected;
                         int skip_end = data_offset + max_data * symbol_samples;
                         if (skip_end > demod_end) demod_end = skip_end;
-                        frame_ok = 1; /* 标记为已处理以触发 reset */
+                        frame_ok = 1;
                     }
                 }
-                /* else: n_bytes < 255, 数据不够，等下一 tick 累积更多 */
             }
-            /* else: total_bits < 8, 数据不够，等下一 tick */
 
             if (frame_ok) {
-                /* 压缩缓冲区：移除已处理的数据 */
-                int consumed = demod_end;
-                int remaining = inst->audio_in_len - consumed;
-                if (remaining > 0) {
-                    memmove(inst->audio_in_buf,
-                           &inst->audio_in_buf[consumed],
-                           (size_t)remaining * sizeof(float));
-                }
+                int remaining = inst->audio_in_len - demod_end;
+                if (remaining > 0) memmove(inst->audio_in_buf, &inst->audio_in_buf[demod_end], (size_t)remaining * sizeof(float));
                 inst->audio_in_len = remaining;
                 inst->audio_in_sync_pos = 0;
                 atcp_frame_sync_reset(&inst->frame_sync);
-                /* 将剩余数据重新送入 frame_sync */
                 if (remaining > 0) {
-                    atcp_frame_sync_feed_batch(&inst->frame_sync,
-                                             inst->audio_in_buf, remaining);
+                    atcp_frame_sync_feed_batch(&inst->frame_sync, inst->audio_in_buf, remaining);
                     inst->audio_in_sync_pos = remaining;
                 }
             }
         } else if (inst->audio_in_len >= inst->audio_buf_size) {
-            /* 缓冲区满但训练符号位置超出范围 → 丢弃并重置 */
-            inst->audio_in_len = 0;
-            inst->audio_in_sync_pos = 0;
+            inst->audio_in_len = 0; inst->audio_in_sync_pos = 0;
             atcp_frame_sync_reset(&inst->frame_sync);
         }
-        /* else: 等待更多数据 */
     }
 
-    /* 防止缓冲区无限累积（无帧检测时的安全阀） */
-    if (!atcp_frame_sync_detected(&inst->frame_sync)
-        && inst->audio_in_len >= inst->audio_buf_size) {
-        /* 保留最后 symbol_samples 个采样（可能包含部分帧前导） */
-        int keep = symbol_samples;
-        int discard = inst->audio_in_len - keep;
+    /* 缓冲区安全阀 */
+    if (!atcp_frame_sync_detected(&inst->frame_sync) && inst->audio_in_len >= inst->audio_buf_size) {
+        int keep = symbol_samples, discard = inst->audio_in_len - keep;
         if (discard > 0) {
-            memmove(inst->audio_in_buf,
-                   &inst->audio_in_buf[discard],
-                   (size_t)keep * sizeof(float));
-            inst->audio_in_len = keep;
-            inst->audio_in_sync_pos = 0;
+            memmove(inst->audio_in_buf, &inst->audio_in_buf[discard], (size_t)keep * sizeof(float));
+            inst->audio_in_len = keep; inst->audio_in_sync_pos = 0;
             atcp_frame_sync_reset(&inst->frame_sync);
-            atcp_frame_sync_feed_batch(&inst->frame_sync,
-                                     inst->audio_in_buf, keep);
+            atcp_frame_sync_feed_batch(&inst->frame_sync, inst->audio_in_buf, keep);
             inst->audio_in_sync_pos = keep;
         }
     }
 
-    /* === 5. 握手 Phase3 链路质量测试自动推进 === */
-    if (inst->state == ATCP_STATE_CONNECTING &&
-        atcp_handshake_get_state(&inst->handshake) == ATCP_HS_PHASE3_TESTING) {
-        /* 自动报告完美链路质量（当前模拟器无噪声信道）
-         * TODO: 实际系统中应发送测试帧并计算真实 BER/丢包率 */
-        atcp_handshake_report_quality(&inst->handshake, 0.0f, 0.0f);
-        (void)0; /* Phase3 auto-pass */
-
-        /* Phase3 通过后需发送 Phase4 消息 */
+    /* === 4. 握手 Phase3 === */
+    if (inst->state == ATCP_STATE_CONNECTING && atcp_handshake_get_state(&inst->handshake) == ATCP_HS_PHASE3_TESTING) {
+        float estimated_ber = 0.0f;
+        if (inst->snr_ema < 6.0f) estimated_ber = 0.05f;
+        else if (inst->snr_ema < 12.0f) estimated_ber = 0.005f;
+        else if (inst->snr_ema < 18.0f) estimated_ber = 0.0001f;
+        atcp_handshake_report_quality(&inst->handshake, estimated_ber, 0.0f);
         if (atcp_handshake_get_state(&inst->handshake) == ATCP_HS_PHASE3_DONE) {
-            uint8_t p4_msg[256];
-            int p4_len = 0;
+            uint8_t p4_msg[256]; int p4_len = 0;
             atcp_handshake_params_t neg = inst->handshake.negotiated;
-            /* 发送协商结果作为 Phase4 确认 */
-            uint8_t p4_data[14];
-            p4_data[0] = (uint8_t)(neg.sample_rate >> 24);
-            p4_data[1] = (uint8_t)(neg.sample_rate >> 16);
-            p4_data[2] = (uint8_t)(neg.sample_rate >> 8);
-            p4_data[3] = (uint8_t)(neg.sample_rate);
-            p4_data[4] = (uint8_t)(neg.qam_order);
-            p4_data[5] = (uint8_t)(neg.n_fft >> 8);
-            p4_data[6] = (uint8_t)(neg.n_fft);
-            p4_data[7] = (uint8_t)(neg.cp_len >> 8);
-            p4_data[8] = (uint8_t)(neg.cp_len);
-            p4_data[9] = (uint8_t)(neg.sub_low >> 8);
-            p4_data[10] = (uint8_t)(neg.sub_low);
-            p4_data[11] = (uint8_t)(neg.sub_high >> 8);
-            p4_data[12] = (uint8_t)(neg.sub_high);
-            p4_data[13] = (uint8_t)(neg.rs_nsym);
-
-            /* 调用 handshake_process 推动状态机进入 PHASE4 */
-            atcp_handshake_process(&inst->handshake, p4_data, 14, p4_msg, &p4_len);
-            (void)0; /* Phase4 step1 */
-
+            uint8_t p4d[14];
+            p4d[0]=(uint8_t)(neg.sample_rate>>24);p4d[1]=(uint8_t)(neg.sample_rate>>16);
+            p4d[2]=(uint8_t)(neg.sample_rate>>8);p4d[3]=(uint8_t)(neg.sample_rate);
+            p4d[4]=(uint8_t)(neg.qam_order);
+            p4d[5]=(uint8_t)(neg.n_fft>>8);p4d[6]=(uint8_t)(neg.n_fft);
+            p4d[7]=(uint8_t)(neg.cp_len>>8);p4d[8]=(uint8_t)(neg.cp_len);
+            p4d[9]=(uint8_t)(neg.sub_low>>8);p4d[10]=(uint8_t)(neg.sub_low);
+            p4d[11]=(uint8_t)(neg.sub_high>>8);p4d[12]=(uint8_t)(neg.sub_high);
+            p4d[13]=(uint8_t)(neg.rs_nsym);
+            atcp_handshake_process(&inst->handshake, p4d, 14, p4_msg, &p4_len);
             if (p4_len > 0) {
-                uint8_t payload[300];
-                int payload_len = 0;
-                atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
-                                       p4_msg, (uint16_t)p4_len, 0,
-                                       payload, (int)sizeof(payload), &payload_len);
-                inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
+                uint8_t pl[300]; int pll = 0;
+                atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0, p4_msg, (uint16_t)p4_len, 0, pl, (int)sizeof(pl), &pll);
+                inst_encode_and_modulate(inst, pl, pll, ATCP_TRUE);
             }
-
-            /* PHASE4_RECEIVED 需再推进一步到 CONNECTED
-             * （模拟器中两端同时 auto-pass，无需等待对端确认） */
             if (atcp_handshake_get_state(&inst->handshake) == ATCP_HS_PHASE4_RECEIVED) {
-                uint8_t dummy_resp[256];
-                int dummy_len = 0;
-                atcp_handshake_process(&inst->handshake, p4_data, 14,
-                                     dummy_resp, &dummy_len);
-                (void)0; /* Phase4 step2 */
+                uint8_t dr[256]; int dl=0;
+                atcp_handshake_process(&inst->handshake, p4d, 14, dr, &dl);
             }
-
-            /* 检查是否已完成握手 */
             if (atcp_handshake_get_state(&inst->handshake) == ATCP_HS_CONNECTED) {
                 inst->state = ATCP_STATE_CONNECTED;
                 atcp_heartbeatcp_rx_update(&inst->heartbeat, now);
                 atcp_handshake_get_config(&inst->handshake, &inst->config);
-#ifdef ATCP_DEBUG
-                fprintf(stderr, "[ATCP-DBG] === HANDSHAKE CONNECTED ===\n");
-#endif
+                inst->current_qam_order = inst->config.qam_order;
+                inst->connect_time_ms = now;
+                inst->reconnect_attempts = 0;
             }
         }
     }
 
-    /* === 6. 仅在CONNECTED状态下处理心跳和ARQ === */
+    /* === 5. CONNECTED === */
     if (inst->state == ATCP_STATE_CONNECTED) {
-        /* 心跳检查 */
-        if (atcp_heartbeatcp_is_timeout(&inst->heartbeat, now)) {
-#ifdef ATCP_DEBUG
-            fprintf(stderr, "[ATCP] HEARTBEAT TIMEOUT: now=%u last_rx=%u diff=%u timeout=%u\n",
-                    now, inst->heartbeat.last_rx_time_ms,
-                    now - inst->heartbeat.last_rx_time_ms,
-                    inst->heartbeat.timeout_ms);
-#endif
-            inst->state = ATCP_STATE_DISCONNECTED;
-            return ATCP_ERR_TIMEOUT;
+        inst->stats.link_uptime_ms = now - inst->connect_time_ms;
+        inst->stats.qam_order_current = inst->current_qam_order;
+        inst->stats.link_quality_score = calc_link_quality(inst);
+        inst->stats.rtt_ms_avg = atcp_arq_sender_get_rtt(&inst->arq_sender);
+        inst->stats.ack_miss_count = (uint32_t)inst->arq_sender.ack_miss_count;
+        inst->stats.ber = estimate_ber_from_snr(inst->snr_ema);
+        /* 有效吞吐率（goodput）= 已交付应用字节 * 8 / 连接时长 */
+        if (inst->stats.link_uptime_ms > 0) {
+            inst->stats.throughput_bps =
+                (float)inst->total_rx_bytes * 8.0f * 1000.0f / (float)inst->stats.link_uptime_ms;
         }
 
+        if (atcp_heartbeatcp_is_timeout(&inst->heartbeat, now)) {
+            if (inst->auto_reconnect) { inst->state = ATCP_STATE_RECONNECTING; inst->reconnect_timer = now; }
+            else { inst->state = ATCP_STATE_DISCONNECTED; return ATCP_ERR_TIMEOUT; }
+        }
+        if (inst->audio_out_len == 0 && atcp_heartbeatcp_need_probe(&inst->heartbeat, now)) {
+            uint8_t hb[64]; int hl=0;
+            atcp_frame_build_payload(ATCP_FRAME_HEARTBEAT, 0, NULL, 0, 0, hb, 64, &hl);
+            inst_encode_and_modulate(inst, hb, hl, ATCP_FALSE);
+            atcp_heartbeatcp_tx_update(&inst->heartbeat, now);
+            inst->heartbeat.probe_sent = 1; /* 标记已发送探测，避免每 tick 重复探测 */
+        }
         if (inst->audio_out_len == 0 && atcp_heartbeatcp_need_send(&inst->heartbeat, now)) {
-            /* 发送心跳帧（仅当缓冲区空时，避免覆盖 ACK） */
-            uint8_t hb_payload[64];
-            int hb_len = 0;
-            atcp_frame_build_payload(ATCP_FRAME_HEARTBEAT, 0, NULL, 0, 0,
-                                   hb_payload, (int)sizeof(hb_payload), &hb_len);
-            inst_encode_and_modulate(inst, hb_payload, hb_len, ATCP_FALSE);
+            uint8_t hb[64]; int hl=0;
+            atcp_frame_build_payload(ATCP_FRAME_HEARTBEAT, 0, NULL, 0, 0, hb, 64, &hl);
+            inst_encode_and_modulate(inst, hb, hl, ATCP_FALSE);
             atcp_heartbeatcp_tx_update(&inst->heartbeat, now);
         }
-
-        /* ARQ超时重传 + 新数据发送循环
-         * 每帧编码调制后立即刷新音频输出，限制每 tick 最多 3 帧避免过载 */
+        /* 速率变更通知（降阶时由 pending_rate_notify 触发，与升阶对称） */
+        if (inst->pending_rate_notify != 0 && inst->audio_out_len == 0) {
+            uint8_t rd[1] = {(uint8_t)inst->pending_rate_notify}; uint8_t rp[64]; int rl=0;
+            atcp_frame_build_payload(ATCP_FRAME_RATE_CHANGE, 0, rd, 1, 0, rp, 64, &rl);
+            inst_encode_and_modulate(inst, rp, rl, ATCP_FALSE);
+            inst->pending_rate_notify = 0;
+        }
+        /* 自适应调制升阶 */
+        if (inst->config.adaptive_modulation && inst->consecutive_success >= SUCCESS_UPGRADE_THRESHOLD) {
+            int target = snr_to_qam_order(inst->snr_ema, inst->config.snr_margin_db);
+            if (target > inst->current_qam_order) {
+                int upgraded = qam_order_upgrade(inst->current_qam_order);
+                if (upgraded <= target) {
+                    inst->current_qam_order = upgraded;
+                    uint8_t rd[1] = {(uint8_t)upgraded}; uint8_t rp[64]; int rl=0;
+                    atcp_frame_build_payload(ATCP_FRAME_RATE_CHANGE, 0, rd, 1, 0, rp, 64, &rl);
+                    inst_encode_and_modulate(inst, rp, rl, ATCP_FALSE);
+                }
+            }
+            inst->consecutive_success = 0;
+        }
+        /* ARQ + 数据发送 */
         for (int tx_burst = 0; tx_burst < 3; tx_burst++) {
-            /* 先刷新音频输出缓冲区 */
             if (inst->audio_out_len > 0 && inst->audio_out_pos < inst->audio_out_len) {
                 int to_wr = inst->audio_out_len - inst->audio_out_pos;
                 if (inst->platform.audio_write) {
-                    int wr = inst->platform.audio_write(
-                        &inst->audio_out_buf[inst->audio_out_pos],
-                        to_wr / 2, 2, inst->platform.user_data);
-                    if (wr > 0) inst->audio_out_pos += wr * 2;
-                    else if (wr < 0) { inst->audio_out_len = 0; inst->audio_out_pos = 0; break; }
+                    int wr = inst->platform.audio_write(&inst->audio_out_buf[inst->audio_out_pos], to_wr/2, 2, inst->platform.user_data);
+                    if (wr > 0) inst->audio_out_pos += wr*2;
+                    else if (wr < 0) { inst->audio_out_len=0; inst->audio_out_pos=0; break; }
                 }
-                if (inst->audio_out_pos >= inst->audio_out_len) {
-                    inst->audio_out_len = 0;
-                    inst->audio_out_pos = 0;
-                }
+                if (inst->audio_out_pos >= inst->audio_out_len) { inst->audio_out_len=0; inst->audio_out_pos=0; }
             }
-            if (inst->audio_out_len > 0) break; /* 写不完则停止突发 */
-
-            /* 优先处理重传 */
-            {
-                atcp_arq_block_t retx[ATCP_ARQ_MAX_WINDOW];
-                int n_retx = atcp_arq_sender_check_timeout(&inst->arq_sender, now,
-                                                          retx, ATCP_ARQ_MAX_WINDOW);
-                if (n_retx > 0) {
-                    uint8_t payload[300];
-                    int payload_len = 0;
-                    atcp_frame_build_payload(ATCP_FRAME_DATA, retx[0].seq,
-                                           retx[0].data, (uint16_t)retx[0].data_len, 0,
-                                           payload, (int)sizeof(payload), &payload_len);
-                    inst_encode_and_modulate(inst, payload, payload_len, ATCP_FALSE);
-                    inst->stats.retransmit_count++;
-                    continue; /* 刷新后继续 */
-                }
+            if (inst->audio_out_len > 0) break;
+            { atcp_arq_block_t retx[ATCP_ARQ_MAX_WINDOW];
+              int n_retx = atcp_arq_sender_check_timeout(&inst->arq_sender, now, retx, ATCP_ARQ_MAX_WINDOW);
+              if (n_retx > 0) {
+                  uint8_t pl[300]; int pll=0;
+                  atcp_frame_build_payload(ATCP_FRAME_DATA, retx[0].seq, retx[0].data, (uint16_t)retx[0].data_len, 0, pl, 300, &pll);
+                  inst_encode_and_modulate(inst, pl, pll, ATCP_FALSE);
+                  inst->stats.retransmit_count++;
+                  continue;
+              }
             }
-
-            /* 发送新数据 */
-            if (inst->tx_data_len > 0 && inst->tx_data_pos < inst->tx_data_len
-                && !atcp_arq_sender_window_full(&inst->arq_sender)) {
-                int remaining = inst->tx_data_len - inst->tx_data_pos;
-                int chunk = (remaining < ATCP_ARQ_MAX_BLOCK_SIZE)
-                            ? remaining : ATCP_ARQ_MAX_BLOCK_SIZE;
-
-                atcp_arq_sender_submit(&inst->arq_sender,
-                                     &inst->tx_data_buf[inst->tx_data_pos],
-                                     chunk, inst->tx_seq);
-
-                uint8_t payload[300];
-                int payload_len = 0;
-                uint8_t flags = 0;
-                if (inst->tx_data_pos + chunk >= inst->tx_data_len) {
-                    flags |= ATCP_FLAG_LAST_BLOCK;
-                }
-                atcp_frame_build_payload(ATCP_FRAME_DATA, inst->tx_seq,
-                                       &inst->tx_data_buf[inst->tx_data_pos],
-                                       (uint16_t)chunk, flags,
-                                       payload, (int)sizeof(payload), &payload_len);
-                inst_encode_and_modulate(inst, payload, payload_len, ATCP_FALSE);
-
-                uint32_t send_now = inst->platform.get_time_ms(inst->platform.user_data);
-                atcp_arq_sender_mark_sent(&inst->arq_sender, inst->tx_seq, send_now);
-
-                inst->tx_data_pos += chunk;
-                inst->tx_seq++;
-                inst->stats.frames_sent++;
-
-                if (inst->tx_data_pos >= inst->tx_data_len) {
-                    inst->tx_data_len = 0;
-                    inst->tx_data_pos = 0;
-                }
-                continue; /* 还有数据就继续 */
+            if (inst->tx_data_len > 0 && inst->tx_data_pos < inst->tx_data_len && !atcp_arq_sender_window_full(&inst->arq_sender)) {
+                int rem = inst->tx_data_len - inst->tx_data_pos;
+                int chunk = (rem < ATCP_ARQ_MAX_BLOCK_SIZE) ? rem : ATCP_ARQ_MAX_BLOCK_SIZE;
+                atcp_arq_sender_submit(&inst->arq_sender, &inst->tx_data_buf[inst->tx_data_pos], chunk, inst->tx_seq);
+                uint8_t pl[300]; int pll=0; uint8_t flags=0;
+                if (inst->tx_data_pos + chunk >= inst->tx_data_len) flags |= ATCP_FLAG_LAST_BLOCK;
+                atcp_frame_build_payload(ATCP_FRAME_DATA, inst->tx_seq, &inst->tx_data_buf[inst->tx_data_pos], (uint16_t)chunk, flags, pl, 300, &pll);
+                inst_encode_and_modulate(inst, pl, pll, ATCP_FALSE);
+                uint32_t sn = inst->platform.get_time_ms(inst->platform.user_data);
+                atcp_arq_sender_mark_sent(&inst->arq_sender, inst->tx_seq, sn);
+                inst->tx_data_pos += chunk; inst->tx_seq++; inst->stats.frames_sent++;
+                if (inst->tx_data_pos >= inst->tx_data_len) { inst->tx_data_len=0; inst->tx_data_pos=0; }
+                continue;
             }
-
-            break; /* 无重传也无新数据，退出突发 */
+            break;
         }
     }
 
@@ -853,22 +969,11 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
     if (inst->audio_out_len > 0 && inst->audio_out_pos < inst->audio_out_len) {
         int to_write = inst->audio_out_len - inst->audio_out_pos;
         if (inst->platform.audio_write) {
-            int written = inst->platform.audio_write(
-                &inst->audio_out_buf[inst->audio_out_pos],
-                to_write / 2,  /* 交错格式，每通道采样数 = total/2 */
-                2,             /* 双声道（差分） */
-                inst->platform.user_data);
-            if (written > 0) {
-                inst->audio_out_pos += written * 2;
-            }
+            int written = inst->platform.audio_write(&inst->audio_out_buf[inst->audio_out_pos], to_write/2, 2, inst->platform.user_data);
+            if (written > 0) inst->audio_out_pos += written*2;
         }
-        /* 如果全部写完，重置 */
-        if (inst->audio_out_pos >= inst->audio_out_len) {
-            inst->audio_out_len = 0;
-            inst->audio_out_pos = 0;
-        }
+        if (inst->audio_out_pos >= inst->audio_out_len) { inst->audio_out_len=0; inst->audio_out_pos=0; }
     }
-
     return ATCP_OK;
 }
 
@@ -890,4 +995,10 @@ int atcp_get_audio_buf_size(const atcp_instance_t *inst)
 {
     if (!inst) return 0;
     return inst->audio_buf_size;
+}
+
+int atcp_get_link_quality(const atcp_instance_t *inst)
+{
+    if (!inst) return 0;
+    return calc_link_quality(inst);
 }
