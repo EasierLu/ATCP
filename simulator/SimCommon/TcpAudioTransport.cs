@@ -86,6 +86,18 @@ public class TcpAudioTransport : IDisposable
     private const int DetailLogCount = 0;  // 前 N 次调用打印详细日志（0=关闭）
     private long _readReturnedDataCount;  // audio_read 返回有效数据的次数
 
+    /* ================================================================
+     * 遥测（供 GUI 读取）—— 信号强度/吞吐统计
+     * ================================================================ */
+    private double _rxRms;          // 接收信号 RMS 的指数移动平均
+    private double _txRms;          // 发送信号 RMS 的指数移动平均
+    private readonly object _statsLock = new();
+
+    /// <summary>日志回调（默认输出到控制台）。GUI 场景可重定向到界面日志。</summary>
+    public Action<string>? Logger { get; set; }
+
+    private void Log(string msg) => (Logger ?? Console.WriteLine).Invoke(msg);
+
     public TcpAudioTransport()
     {
         _writeDelegate = OnAudioWrite;
@@ -110,7 +122,7 @@ public class TcpAudioTransport : IDisposable
     public void Connect(string host, int lPort, int rPort, int micPort, char role)
     {
         _role = role;
-        Console.WriteLine($"[Transport] 正在连接中间件 {host} (角色: {role})...");
+        Log($"[Transport] 正在连接中间件 {host} (角色: {role})...");
 
         try
         {
@@ -135,10 +147,10 @@ public class TcpAudioTransport : IDisposable
             throw;
         }
 
-        Console.WriteLine("[Transport] 所有通道已连接。");
+        Log("[Transport] 所有通道已连接。");
     }
 
-    private static TcpClient ConnectChannel(string host, int port, char role, string name)
+    private TcpClient ConnectChannel(string host, int port, char role, string name)
     {
         var client = new TcpClient { NoDelay = true };
 
@@ -153,14 +165,14 @@ public class TcpAudioTransport : IDisposable
             catch (SocketException) when (attempt < 30)
             {
                 if (attempt == 1)
-                    Console.WriteLine($"[Transport] 等待 {name} (port {port})...");
+                    Log($"[Transport] 等待 {name} (port {port})...");
                 Thread.Sleep(1000);
             }
         }
 
         // 发送角色标识字节
         client.GetStream().WriteByte((byte)role);
-        Console.WriteLine($"[Transport] {name} (port {port}) 已连接。");
+        Log($"[Transport] {name} (port {port}) 已连接。");
         return client;
     }
 
@@ -251,6 +263,7 @@ public class TcpAudioTransport : IDisposable
             }
             _writeCallCount++;
             _writeTotalSamples += nSamples;
+            UpdateRms(ref _txRms, all, totalFloats);
             PrintDiag();
             return nSamples;
         }
@@ -279,7 +292,7 @@ public class TcpAudioTransport : IDisposable
     public void SetAudioBufSize(int size)
     {
         _audioBufSize = size;
-        Console.WriteLine($"[Transport] 音频缓冲区大小: {size} floats ({size * 4 / 1024.0:F1} KB)");
+        Log($"[Transport] 音频缓冲区大小: {size} floats ({size * 4 / 1024.0:F1} KB)");
     }
 
     private int OnAudioRead(IntPtr samples, int nSamples, int nChannels, IntPtr userData)
@@ -303,6 +316,7 @@ public class TcpAudioTransport : IDisposable
                     _readCallCount++;
                     _readTotalSamples += available;
                     _readReturnedDataCount++;
+                    UpdateRms(ref _rxRms, buf, available);
 
                     if (_readCallCount <= DetailLogCount)
                     {
@@ -336,6 +350,7 @@ public class TcpAudioTransport : IDisposable
                     _readCallCount++;
                     _readTotalSamples += available;
                     _readReturnedDataCount++;
+                    UpdateRms(ref _rxRms, buf, available);
 
                     if (_readCallCount <= DetailLogCount)
                     {
@@ -456,6 +471,35 @@ public class TcpAudioTransport : IDisposable
     }
 
     /* ================================================================
+     * 遥测辅助
+     * ================================================================ */
+
+    /// <summary>更新信号 RMS 的指数移动平均（线程安全）。</summary>
+    private void UpdateRms(ref double ema, float[] data, int n)
+    {
+        if (n <= 0) return;
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) sum += (double)data[i] * data[i];
+        double rms = Math.Sqrt(sum / n);
+        lock (_statsLock)
+        {
+            ema = 0.1 * rms + 0.9 * ema;
+        }
+    }
+
+    /// <summary>获取传输层遥测快照（线程安全）。</summary>
+    public TransportSnapshot GetSnapshot()
+    {
+        double tx, rx;
+        lock (_statsLock) { tx = _txRms; rx = _rxRms; }
+        return new TransportSnapshot(
+            _writeCallCount, _writeTotalSamples,
+            _readCallCount, _readTotalSamples,
+            _readReturnedDataCount, _readZeroCount,
+            tx, rx);
+    }
+
+    /* ================================================================
      * IDisposable
      * ================================================================ */
 
@@ -470,3 +514,18 @@ public class TcpAudioTransport : IDisposable
         GC.SuppressFinalize(this);
     }
 }
+
+/// <summary>传输层遥测快照（不可变）。</summary>
+/// <param name="WriteCalls">audio_write 调用次数</param>
+/// <param name="WriteSamples">累计写入采样数</param>
+/// <param name="ReadCalls">audio_read 返回有效数据的调用次数</param>
+/// <param name="ReadSamples">累计读取采样数</param>
+/// <param name="ReadWithData">audio_read 返回非空的次数</param>
+/// <param name="ReadZero">audio_read 返回空的次数</param>
+/// <param name="TxRms">发送信号 RMS(幅度)</param>
+/// <param name="RxRms">接收信号 RMS(幅度，可作为信号强度指示)</param>
+public readonly record struct TransportSnapshot(
+    long WriteCalls, long WriteSamples,
+    long ReadCalls, long ReadSamples,
+    long ReadWithData, long ReadZero,
+    double TxRms, double RxRms);

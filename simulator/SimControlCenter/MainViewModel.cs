@@ -1,0 +1,390 @@
+using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using SimCommon;
+
+namespace SimControlCenter;
+
+/// <summary>SNR 扫描结果行。</summary>
+public sealed record SweepRow(
+    double AppliedSnrDb, double LibSnrDb, double GoodputKbps,
+    long Retransmits, long SeqGaps, double DeliveredBer);
+
+/// <summary>
+/// 主视图模型：中间件在本进程内运行（无 ATCP 依赖→稳定，承载信道模型）；
+/// 上/下位机作为独立子进程运行（ATCP 库为单实例/单进程设计，进程内多实例会崩溃），
+/// 通过遥测 JSON 文件回报指标。提供信道实时调参、指标遥测、PRBS 测试与 SNR 扫描。
+/// </summary>
+public sealed class MainViewModel : ObservableObject
+{
+    // 默认开启 AWGN(SNR=30dB) 作为损伤演示（atcp.dll 已修复负偏移越界崩溃，可安全施加损伤）。
+    private readonly ChannelConfig _channel = new() { SnrDb = 30.0, AwgnEnabled = true };
+    private readonly MiddlewareEngine _mid;
+
+    // 上/下位机作为独立子进程运行
+    private System.Diagnostics.Process? _procUpper;
+    private System.Diagnostics.Process? _procLower;
+    private readonly string _upperTelemPath = Path.Combine(AppContext.BaseDirectory, "upper.telemetry.json");
+    private readonly string _lowerTelemPath = Path.Combine(AppContext.BaseDirectory, "lower.telemetry.json");
+    private volatile RoleTelemetryDto? _upDto;
+    private volatile RoleTelemetryDto? _lowDto;
+
+    private readonly ConcurrentQueue<string> _logQueue = new();
+    private CancellationTokenSource? _sweepCts;
+    private bool _stopping;
+
+    // 图表历史
+    private readonly List<double> _upGoodput = new();
+    private readonly List<double> _upSnr = new();
+    private readonly List<double> _lowGoodput = new();
+    private readonly List<double> _lowSnr = new();
+    private const int HistCap = 180;
+
+    public MetricsViewModel Metrics { get; } = new();
+    public ObservableCollection<string> LogLines { get; } = new();
+    public ObservableCollection<SweepRow> SweepResults { get; } = new();
+
+    public IReadOnlyList<double> UpperGoodputHist => _upGoodput;
+    public IReadOnlyList<double> UpperSnrHist => _upSnr;
+    public IReadOnlyList<double> LowerGoodputHist => _lowGoodput;
+    public IReadOnlyList<double> LowerSnrHist => _lowSnr;
+
+    public RelayCommand StartCommand { get; }
+    public RelayCommand StopCommand { get; }
+    public RelayCommand ApplyPresetCommand { get; }
+    public RelayCommand RunSweepCommand { get; }
+    public RelayCommand StopSweepCommand { get; }
+    public RelayCommand ExportCsvCommand { get; }
+
+    public MainViewModel()
+    {
+        _mid = new MiddlewareEngine(_channel) { Logger = EnqueueLog };
+
+        StartCommand = new RelayCommand(Start, () => !IsRunning);
+        StopCommand = new RelayCommand(Stop, () => IsRunning);
+        ApplyPresetCommand = new RelayCommand(ApplyPreset);
+        RunSweepCommand = new RelayCommand(RunSweep, () => IsRunning && ModeIsPrbs && !IsSweeping);
+        StopSweepCommand = new RelayCommand(() => _sweepCts?.Cancel(), () => IsSweeping);
+        ExportCsvCommand = new RelayCommand(ExportCsv, () => SweepResults.Count > 0);
+
+        EnqueueLog("[控制中心] 就绪。选择模式/信道参数后点击 [启动]。");
+    }
+
+    /* ===================== 运行状态 ===================== */
+    private bool _isRunning;
+    public bool IsRunning { get => _isRunning; private set { if (SetField(ref _isRunning, value)) { OnPropertyChanged(nameof(NotRunning)); RaiseCommands(); } } }
+    public bool NotRunning => !_isRunning;
+
+    private bool _isSweeping;
+    public bool IsSweeping { get => _isSweeping; private set { if (SetField(ref _isSweeping, value)) RaiseCommands(); } }
+
+    private string _statusText = "未启动";
+    public string StatusText { get => _statusText; private set => SetField(ref _statusText, value); }
+
+    /* ===================== 配置选择 ===================== */
+    private bool _modeIsPrbs;
+    public bool ModeIsPrbs { get => _modeIsPrbs; set { if (SetField(ref _modeIsPrbs, value)) { OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
+    public string ModeText => _modeIsPrbs ? "PRBS 性能测试" : "文本回显";
+
+    public int[] SampleRates { get; } = { 44100, 48000, 96000, 192000 };
+    private int _selectedSampleRate = 44100;
+    public int SelectedSampleRate { get => _selectedSampleRate; set => SetField(ref _selectedSampleRate, value); }
+
+    public int[] QamOrders { get; } = { 4, 16, 64, 256 };
+    private int _selectedQam = 16;
+    public int SelectedQamOrder { get => _selectedQam; set => SetField(ref _selectedQam, value); }
+
+    public ChannelPreset[] Presets { get; } = (ChannelPreset[])Enum.GetValues(typeof(ChannelPreset));
+    private ChannelPreset _selectedPreset = ChannelPreset.Clean;
+    public ChannelPreset SelectedPreset { get => _selectedPreset; set => SetField(ref _selectedPreset, value); }
+
+    public FadingType[] FadingTypes { get; } = (FadingType[])Enum.GetValues(typeof(FadingType));
+    public int[] OversampleFactors { get; } = { 1, 2, 4 };
+
+    /* ===================== 信道参数（直接映射到 ChannelConfig） ===================== */
+    public bool ChannelEnabled { get => _channel.Enabled; set { _channel.Enabled = value; OnPropertyChanged(); } }
+    public bool AwgnEnabled { get => _channel.AwgnEnabled; set { _channel.AwgnEnabled = value; OnPropertyChanged(); } }
+    public double SnrDb { get => _channel.SnrDb; set { _channel.SnrDb = value; OnPropertyChanged(); } }
+    public bool MultipathEnabled { get => _channel.MultipathEnabled; set { _channel.MultipathEnabled = value; OnPropertyChanged(); } }
+    public bool FadingEnabled { get => _channel.FadingEnabled; set { _channel.FadingEnabled = value; OnPropertyChanged(); } }
+    public FadingType SelectedFadingType { get => _channel.Fading; set { _channel.Fading = value; OnPropertyChanged(); } }
+    public double DopplerHz { get => _channel.DopplerHz; set { _channel.DopplerHz = value; OnPropertyChanged(); } }
+    public double RicianKdB { get => _channel.RicianKdB; set { _channel.RicianKdB = value; OnPropertyChanged(); } }
+    public bool PhaseNoiseEnabled { get => _channel.PhaseNoiseEnabled; set { _channel.PhaseNoiseEnabled = value; OnPropertyChanged(); } }
+    public double PhaseNoiseStdDeg { get => _channel.PhaseNoiseStdDeg; set { _channel.PhaseNoiseStdDeg = value; OnPropertyChanged(); } }
+    public bool JitterEnabled { get => _channel.JitterEnabled; set { _channel.JitterEnabled = value; OnPropertyChanged(); } }
+    public double JitterPpm { get => _channel.JitterPpm; set { _channel.JitterPpm = value; OnPropertyChanged(); } }
+    public bool DistortionEnabled { get => _channel.DistortionEnabled; set { _channel.DistortionEnabled = value; OnPropertyChanged(); } }
+    public double GainDb { get => _channel.GainDb; set { _channel.GainDb = value; OnPropertyChanged(); } }
+    public double SaturationLevel { get => _channel.SaturationLevel; set { _channel.SaturationLevel = value; OnPropertyChanged(); } }
+    public double DcOffset { get => _channel.DcOffset; set { _channel.DcOffset = value; OnPropertyChanged(); } }
+    public bool AgcEnabled { get => _channel.AgcEnabled; set { _channel.AgcEnabled = value; OnPropertyChanged(); } }
+    public double AgcTarget { get => _channel.AgcTarget; set { _channel.AgcTarget = value; OnPropertyChanged(); } }
+    public int SelectedOversample { get => _channel.OversampleFactor; set { _channel.OversampleFactor = value; OnPropertyChanged(); } }
+
+    /* ===================== 扫描参数 ===================== */
+    private double _sweepStart = 4, _sweepStop = 30, _sweepStep = 2, _sweepDwell = 4;
+    public double SweepStartDb { get => _sweepStart; set => SetField(ref _sweepStart, value); }
+    public double SweepStopDb { get => _sweepStop; set => SetField(ref _sweepStop, value); }
+    public double SweepStepDb { get => _sweepStep; set => SetField(ref _sweepStep, value); }
+    public double SweepDwellSec { get => _sweepDwell; set => SetField(ref _sweepDwell, value); }
+
+    /* ===================== 波形访问（供 code-behind 绘图） ===================== */
+    public float[] GetWaveform(bool downlink) => _mid.GetWaveform(downlink);
+
+    /* ===================== 编排 ===================== */
+    private void Start()
+    {
+        if (IsRunning) return;
+        StatusText = "启动中...";
+        Task.Run(() =>
+        {
+            try
+            {
+                var mode = ModeIsPrbs ? RoleMode.Prbs : RoleMode.Text;
+                _channel.SampleRate = SelectedSampleRate;
+
+                TryDelete(_upperTelemPath);
+                TryDelete(_lowerTelemPath);
+                _upDto = null; _lowDto = null;
+
+                // 中间件在本进程内运行（无 ATCP 依赖 → 稳定），承载信道模型
+                _mid.Start();
+
+                // 上/下位机作为独立子进程（各自单一 ATCP 实例 → 稳定）
+                _procLower = LaunchChild("SimLower", 'L', _lowerTelemPath, mode);
+                _procUpper = LaunchChild("SimUpper", 'U', _upperTelemPath, mode);
+
+                UI(() => { IsRunning = true; StatusText = "运行中"; });
+            }
+            catch (Exception ex)
+            {
+                EnqueueLog($"[启动] 失败: {ex.Message}");
+                KillChildren();
+                try { _mid.Stop(); } catch { }
+                UI(() => { IsRunning = false; StatusText = "启动失败"; });
+            }
+        });
+    }
+
+    private void Stop()
+    {
+        if (_stopping) return;
+        _stopping = true;
+        StatusText = "停止中...";
+        _sweepCts?.Cancel();
+        Task.Run(() =>
+        {
+            KillChildren();
+            try { _mid.Stop(); } catch { }
+            UI(() => { IsRunning = false; StatusText = "已停止"; _stopping = false; });
+        });
+    }
+
+    /* ===================== 子进程管理 ===================== */
+    private System.Diagnostics.Process LaunchChild(string project, char role, string telemPath, RoleMode mode)
+    {
+        string exe = ResolveExe(project);
+        if (!File.Exists(exe))
+            throw new FileNotFoundException($"未找到子进程可执行文件: {exe}（请先构建 {project}）");
+
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = exe,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        psi.ArgumentList.Add("127.0.0.1");
+        if (mode == RoleMode.Prbs) psi.ArgumentList.Add("--prbs");
+        psi.ArgumentList.Add($"--telemetry={telemPath}");
+
+        var p = new System.Diagnostics.Process { StartInfo = psi, EnableRaisingEvents = true };
+        p.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) EnqueueLog($"[{role}] {e.Data}"); };
+        p.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) EnqueueLog($"[{role}!] {e.Data}"); };
+        p.Exited += (_, _) => { if (IsRunning) EnqueueLog($"[{role}] 子进程已退出 (code={SafeExitCode(p)})"); };
+        p.Start();
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
+        EnqueueLog($"[{role}] 已启动子进程 (PID {p.Id})");
+        return p;
+    }
+
+    private static int SafeExitCode(System.Diagnostics.Process p)
+    { try { return p.ExitCode; } catch { return -1; } }
+
+    private static string ResolveExe(string project)
+    {
+        string baseDir = AppContext.BaseDirectory;
+        string config = baseDir.Contains(@"\Release\", StringComparison.OrdinalIgnoreCase) ? "Release" : "Debug";
+        return Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..",
+            project, "bin", config, "net9.0", project + ".exe"));
+    }
+
+    private void KillChildren()
+    {
+        foreach (var p in new[] { _procUpper, _procLower })
+        {
+            try { if (p != null && !p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            try { p?.Dispose(); } catch { }
+        }
+        _procUpper = null; _procLower = null;
+    }
+
+    private static void TryDelete(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
+
+    private void ApplyPreset()
+    {
+        _channel.ApplyPreset(SelectedPreset);
+        RaiseChannelProps();
+        EnqueueLog($"[信道] 已应用预设: {SelectedPreset}");
+    }
+
+    /* ===================== SNR 扫描 ===================== */
+    private void RunSweep()
+    {
+        if (!IsRunning || !ModeIsPrbs || IsSweeping) return;
+        _sweepCts = new CancellationTokenSource();
+        var ct = _sweepCts.Token;
+        IsSweeping = true;
+        UI(() => SweepResults.Clear());
+        EnqueueLog($"[扫描] 开始: {SweepStartDb}→{SweepStopDb} dB 步长 {SweepStepDb} 驻留 {SweepDwellSec}s");
+
+        Task.Run(() =>
+        {
+            try
+            {
+                double start = SweepStartDb, stop = SweepStopDb, step = Math.Max(0.5, SweepStepDb);
+                int dwellMs = Math.Max(1, (int)(SweepDwellSec * 1000));
+
+                for (double snr = start; snr <= stop + 1e-6 && !ct.IsCancellationRequested; snr += step)
+                {
+                    UI(() => { AwgnEnabled = true; SnrDb = Math.Round(snr, 2); });
+
+                    var d0 = _lowDto;
+                    long r0 = d0?.RetransmitCount ?? 0, g0 = d0?.PrbsSeqGaps ?? 0;
+                    long be0 = d0?.PrbsBitErrors ?? 0, bc0 = d0?.PrbsBitsChecked ?? 0;
+
+                    int waited = 0;
+                    while (waited < dwellMs && !ct.IsCancellationRequested) { Thread.Sleep(100); waited += 100; }
+
+                    var d1 = _lowDto;
+                    long dbe = (d1?.PrbsBitErrors ?? 0) - be0, dbc = (d1?.PrbsBitsChecked ?? 0) - bc0;
+                    double ber = dbc > 0 ? (double)dbe / dbc : 0.0;
+                    var row = new SweepRow(
+                        Math.Round(snr, 1), Math.Round(d1?.SnrDb ?? 0.0, 1),
+                        Math.Round((d1?.GoodputBps ?? 0.0) / 1000.0, 2),
+                        (long)(d1?.RetransmitCount ?? 0) - r0, (d1?.PrbsSeqGaps ?? 0) - g0, ber);
+                    UI(() => { SweepResults.Add(row); ExportCsvCommand.RaiseCanExecuteChanged(); });
+                }
+                EnqueueLog("[扫描] 完成。");
+            }
+            catch (Exception ex) { EnqueueLog($"[扫描] 异常: {ex.Message}"); }
+            finally { UI(() => IsSweeping = false); }
+        }, ct);
+    }
+
+    private void ExportCsv()
+    {
+        try
+        {
+            var dlg = new Microsoft.Win32.SaveFileDialog
+            {
+                Filter = "CSV 文件|*.csv",
+                FileName = $"atcp_snr_sweep_{DateTime.Now:yyyyMMdd_HHmmss}.csv"
+            };
+            if (dlg.ShowDialog() != true) return;
+
+            using var sw = new StreamWriter(dlg.FileName, false, System.Text.Encoding.UTF8);
+            sw.WriteLine("AppliedSNR_dB,LibSNR_dB,Goodput_kbps,Retransmits,SeqGaps,DeliveredBER");
+            foreach (var r in SweepResults)
+                sw.WriteLine($"{r.AppliedSnrDb},{r.LibSnrDb},{r.GoodputKbps},{r.Retransmits},{r.SeqGaps},{r.DeliveredBer:E3}");
+            EnqueueLog($"[导出] 已保存 {SweepResults.Count} 行到 {dlg.FileName}");
+        }
+        catch (Exception ex) { EnqueueLog($"[导出] 失败: {ex.Message}"); }
+    }
+
+    /* ===================== 刷新（UI 线程调用） ===================== */
+    public void Refresh()
+    {
+        while (_logQueue.TryDequeue(out var line))
+        {
+            LogLines.Add(line);
+            if (LogLines.Count > 400) LogLines.RemoveAt(0);
+        }
+
+        if (!IsRunning) return;
+
+        // 子进程崩溃检测（重度信道可能触发 atcp.dll 已知稳定性问题）：清洁停止，不抛摆。
+        if (!_stopping && ((_procUpper?.HasExited ?? false) || (_procLower?.HasExited ?? false)))
+        {
+            EnqueueLog("[控制中心] 上/下位机子进程异常退出（当前信道较恶劣，可能触发了 atcp.dll 的已知稳定性问题）。已停止会话，请提高 SNR 或减轻信道损伤后重试。");
+            StatusText = "子进程异常退出";
+            Stop();
+            return;
+        }
+
+        var up = RoleTelemetryDto.TryReadFromFile(_upperTelemPath);
+        var low = RoleTelemetryDto.TryReadFromFile(_lowerTelemPath);
+        if (up != null) _upDto = up;
+        if (low != null) _lowDto = low;
+
+        var upSnap = _upDto?.ToSnapshot() ?? default;
+        var lowSnap = _lowDto?.ToSnapshot() ?? default;
+        var mid = _mid.GetSnapshot();
+        Metrics.Update(upSnap, lowSnap, mid);
+
+        Push(_upGoodput, upSnap.GoodputBps / 1000.0);
+        Push(_upSnr, upSnap.Stats.SnrDb);
+        Push(_lowGoodput, lowSnap.GoodputBps / 1000.0);
+        Push(_lowSnr, lowSnap.Stats.SnrDb);
+    }
+
+    private static void Push(List<double> list, double v)
+    {
+        list.Add(v);
+        if (list.Count > HistCap) list.RemoveAt(0);
+    }
+
+    /* ===================== 辅助 ===================== */
+    private void EnqueueLog(string msg) => _logQueue.Enqueue($"{DateTime.Now:HH:mm:ss} {msg}");
+
+    private void RaiseCommands()
+    {
+        StartCommand.RaiseCanExecuteChanged();
+        StopCommand.RaiseCanExecuteChanged();
+        RunSweepCommand.RaiseCanExecuteChanged();
+        StopSweepCommand.RaiseCanExecuteChanged();
+        ExportCsvCommand.RaiseCanExecuteChanged();
+    }
+
+    private void RaiseChannelProps()
+    {
+        foreach (var n in new[]
+        {
+            nameof(ChannelEnabled), nameof(AwgnEnabled), nameof(SnrDb), nameof(MultipathEnabled),
+            nameof(FadingEnabled), nameof(SelectedFadingType), nameof(DopplerHz), nameof(RicianKdB),
+            nameof(PhaseNoiseEnabled), nameof(PhaseNoiseStdDeg), nameof(JitterEnabled), nameof(JitterPpm),
+            nameof(DistortionEnabled), nameof(GainDb), nameof(SaturationLevel), nameof(DcOffset),
+            nameof(AgcEnabled), nameof(AgcTarget), nameof(SelectedOversample),
+        }) OnPropertyChanged(n);
+    }
+
+    private static void UI(Action a)
+    {
+        var d = Application.Current?.Dispatcher;
+        if (d == null || d.CheckAccess()) a();
+        else d.Invoke(a);
+    }
+
+    public void Shutdown()
+    {
+        _sweepCts?.Cancel();
+        KillChildren();
+        try { _mid.Stop(); } catch { }
+    }
+}
