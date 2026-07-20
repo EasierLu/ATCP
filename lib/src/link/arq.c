@@ -10,10 +10,18 @@ void atcp_arq_sender_init(atcp_arq_sender_t *s, int window_size,
     memset(s, 0, sizeof(*s));
     if (window_size > ATCP_ARQ_MAX_WINDOW)
         window_size = ATCP_ARQ_MAX_WINDOW;
+    if (window_size < ATCP_ARQ_MIN_WINDOW)
+        window_size = ATCP_ARQ_MIN_WINDOW;
     s->window_size     = window_size;
     s->max_window_size = window_size;
+    s->min_window_size = ATCP_ARQ_MIN_WINDOW;
+    s->ssthresh        = window_size;  /* 初始慢启动阈值=最大窗口 */
     s->ack_timeout_ms  = ack_timeout_ms;
+    s->base_timeout_ms = ack_timeout_ms;
     s->max_ack_miss    = max_ack_miss;
+    s->rtt_ema         = (float)ack_timeout_ms * 0.5f; /* 初始RTT估算 */
+    s->rtt_dev         = 0.0f;
+    s->rtt_initialized = 0;
 }
 
 atcp_status_t atcp_arq_sender_submit(atcp_arq_sender_t *s, const uint8_t *data, int len, uint16_t seq)
@@ -27,10 +35,11 @@ atcp_status_t atcp_arq_sender_submit(atcp_arq_sender_t *s, const uint8_t *data, 
 
     int slot = seq % ATCP_ARQ_MAX_WINDOW;
     memcpy(s->window[slot].data, data, len);
-    s->window[slot].data_len = len;
-    s->window[slot].seq      = seq;
-    s->window[slot].valid    = ATCP_TRUE;
-    s->send_time[slot]       = UINT32_MAX; /* 未发送 */
+    s->window[slot].data_len   = len;
+    s->window[slot].seq        = seq;
+    s->window[slot].valid      = ATCP_TRUE;
+    s->window[slot].retx_count = 0;
+    s->send_time[slot]         = UINT32_MAX; /* 未发送 */
 
     return ATCP_OK;
 }
@@ -61,45 +70,86 @@ atcp_status_t atcp_arq_sender_get_next(atcp_arq_sender_t *s, atcp_arq_block_t *b
     return ATCP_OK;
 }
 
-atcp_status_t atcp_arq_sender_process_ack(atcp_arq_sender_t *s, uint8_t bitmap, uint16_t ack_base_seq)
+/* 更新RTT估算和自适应超时 */
+static void update_rtt(atcp_arq_sender_t *s, float rtt_sample)
+{
+    if (!s->rtt_initialized) {
+        s->rtt_ema = rtt_sample;
+        s->rtt_dev = rtt_sample * 0.5f;
+        s->rtt_initialized = 1;
+    } else {
+        /* Jacobson/Karels算法 */
+        float err = rtt_sample - s->rtt_ema;
+        s->rtt_ema += err * 0.125f;          /* alpha = 1/8 */
+        float abs_err = (err >= 0) ? err : -err;
+        s->rtt_dev += (abs_err - s->rtt_dev) * 0.25f;  /* beta = 1/4 */
+    }
+
+    /* timeout = RTT_EMA * 2 + RTT_DEV * 4 (至少为base_timeout的一半) */
+    float timeout = s->rtt_ema * 2.0f + s->rtt_dev * 4.0f;
+    uint32_t new_timeout = (uint32_t)(timeout + 0.5f);
+    uint32_t min_timeout = s->base_timeout_ms / 2;
+    uint32_t max_timeout = s->base_timeout_ms * 4;
+    if (new_timeout < min_timeout) new_timeout = min_timeout;
+    if (new_timeout > max_timeout) new_timeout = max_timeout;
+    s->ack_timeout_ms = new_timeout;
+}
+
+atcp_status_t atcp_arq_sender_process_ack(atcp_arq_sender_t *s, uint8_t bitmap, uint16_t ack_base_seq, uint32_t current_time_ms)
 {
     if (!s)
         return ATCP_ERR_INVALID_PARAM;
 
-    /* 处理前向ACK：接收端的 expected_seq 可能已超前于发送端 base_seq
-     * （当中间的ACK丢失时会发生这种情况）
-     * 需要将 base_seq 追赶到 ack_base_seq */
+    /* 处理前向ACK */
     int gap = (ack_base_seq - s->base_seq) & 0xFFFF;
     if (gap > 0 && gap <= s->window_size) {
-        /* 清除跳过的槽位（这些帧已被接收端确认） */
         while (s->base_seq != ack_base_seq) {
             int slot = s->base_seq % ATCP_ARQ_MAX_WINDOW;
+            /* RTT 采样（Karn 算法：仅对未重传块采样，避免二义性） */
+            if (s->window[slot].valid && s->window[slot].retx_count == 0
+                && s->send_time[slot] != UINT32_MAX) {
+                update_rtt(s, (float)(current_time_ms - s->send_time[slot]));
+            }
             s->window[slot].valid = ATCP_FALSE;
             s->send_time[slot] = 0;
             s->base_seq++;
         }
     } else if (gap > s->window_size) {
-        return ATCP_OK; /* 过期或无效ACK，忽略 */
+        return ATCP_OK; /* 过期或无效ACK */
     }
-    /* gap == 0 时直接处理 bitmap */
 
-    /* 收到有效ACK，重置计数并恢复窗口 */
+    /* 收到有效ACK，重置miss计数 */
     s->ack_miss_count = 0;
-    s->window_size = s->max_window_size;
+
+    /* AIMD: 加性增窗口（慢启动/拥塞避免） */
+    if (s->window_size < s->ssthresh) {
+        /* 慢启动: 每次ACK窗口+2（指数增长） */
+        s->window_size += 2;
+    } else {
+        /* 拥塞避免: 每次ACK窗口+1（线性增长） */
+        s->window_size += 1;
+    }
+    if (s->window_size > s->max_window_size)
+        s->window_size = s->max_window_size;
 
     /* 处理bitmap，清除已确认的块并滑动窗口 */
     for (int i = 0; i < 8; i++) {
         if (bitmap & (1 << i)) {
             int slot = (s->base_seq + i) % ATCP_ARQ_MAX_WINDOW;
+            /* RTT 采样（Karn 算法：仅对未重传块采样） */
+            if (s->window[slot].valid && s->window[slot].retx_count == 0
+                && s->send_time[slot] != UINT32_MAX) {
+                update_rtt(s, (float)(current_time_ms - s->send_time[slot]));
+            }
             s->window[slot].valid = ATCP_FALSE;
             s->send_time[slot] = 0;
         }
     }
 
-    /* 滑动窗口：连续已确认的块，不超过 next_seq */
+    /* 滑动窗口 */
     for (int i = 0; i < 8; i++) {
         if (s->base_seq >= s->next_seq)
-            break; /* 不滑过未提交的位置 */
+            break;
         int slot = s->base_seq % ATCP_ARQ_MAX_WINDOW;
         if (!s->window[slot].valid) {
             s->base_seq++;
@@ -129,14 +179,27 @@ int atcp_arq_sender_check_timeout(atcp_arq_sender_t *s, uint32_t current_time_ms
         if (s->send_time[slot] == UINT32_MAX)
             continue; /* 未发送 */
         if (current_time_ms - s->send_time[slot] >= s->ack_timeout_ms) {
-            retx_out[retx_count++] = s->window[slot];
-            s->send_time[slot] = current_time_ms; /* 重置发送时间 */
-            s->ack_miss_count++;
-            if (s->ack_miss_count >= s->max_ack_miss) {
-                int half = s->max_window_size / 2;
-                s->window_size = (half > 1) ? half : 1;
+            /* 检查重传次数限制 */
+            if (s->window[slot].retx_count >= ATCP_ARQ_MAX_RETX_PER_BLOCK) {
+                /* 超过最大重传次数，丢弃该块 */
+                s->window[slot].valid = ATCP_FALSE;
+                s->send_time[slot] = 0;
+                continue;
             }
+
+            retx_out[retx_count++] = s->window[slot];
+            s->window[slot].retx_count++;
+            s->send_time[slot] = current_time_ms;
+            s->ack_miss_count++;
         }
+    }
+
+    /* AIMD: 乘性减窗口 —— 一次超时事件仅减半一次（无论本次有多少块超时） */
+    if (retx_count > 0) {
+        s->ssthresh = s->window_size / 2;
+        if (s->ssthresh < s->min_window_size)
+            s->ssthresh = s->min_window_size;
+        s->window_size = s->ssthresh;
     }
 
     return retx_count;
@@ -146,13 +209,19 @@ void atcp_arq_sender_reset(atcp_arq_sender_t *s)
 {
     if (!s) return;
     int mws = s->max_window_size;
-    uint32_t ato = s->ack_timeout_ms;
+    uint32_t ato = s->base_timeout_ms;
     int mam = s->max_ack_miss;
     memset(s, 0, sizeof(*s));
     s->max_window_size = mws;
     s->window_size     = mws;
+    s->min_window_size = ATCP_ARQ_MIN_WINDOW;
+    s->ssthresh        = mws;
     s->ack_timeout_ms  = ato;
+    s->base_timeout_ms = ato;
     s->max_ack_miss    = mam;
+    s->rtt_ema         = (float)ato * 0.5f;
+    s->rtt_dev         = 0.0f;
+    s->rtt_initialized = 0;
 }
 
 void atcp_arq_sender_mark_sent(atcp_arq_sender_t *s, uint16_t seq, uint32_t now_ms) {
@@ -162,14 +231,19 @@ void atcp_arq_sender_mark_sent(atcp_arq_sender_t *s, uint16_t seq, uint32_t now_
     int slot = seq % ATCP_ARQ_MAX_WINDOW;
     s->send_time[slot] = now_ms;
 
-    /* 更新 next_seq：当调用方绕过 get_next 直接发送时，
-     * 需要同步推进 next_seq，否则 window_full / check_timeout 失效 */
+    /* 更新 next_seq */
     uint16_t next = (uint16_t)(seq + 1);
     int dist_next = (next - s->base_seq) & 0xFFFF;
     int dist_cur  = (s->next_seq - s->base_seq) & 0xFFFF;
     if (dist_next > dist_cur) {
         s->next_seq = next;
     }
+}
+
+float atcp_arq_sender_get_rtt(const atcp_arq_sender_t *s)
+{
+    if (!s || !s->rtt_initialized) return 0.0f;
+    return s->rtt_ema;
 }
 
 /* ========== 接收端 ========== */
@@ -197,6 +271,7 @@ atcp_status_t atcp_arq_receiver_process(atcp_arq_receiver_t *r, const uint8_t *d
     r->buffer[slot].valid    = ATCP_TRUE;
 
     r->rx_bitmap |= (1 << offset);
+    r->pending_ack_count++;
 
     return ATCP_OK;
 }
@@ -206,13 +281,13 @@ uint8_t atcp_arq_receiver_generate_bitmap(atcp_arq_receiver_t *r, uint16_t *base
     if (!r) return 0;
     if (base_seq_out)
         *base_seq_out = r->expected_seq;
+    r->pending_ack_count = 0; /* 生成bitmap后重置计数 */
     return r->rx_bitmap;
 }
 
 atcp_bool_t atcp_arq_receiver_has_complete(const atcp_arq_receiver_t *r)
 {
     if (!r) return ATCP_FALSE;
-    /* 至少bit0已收到 */
     return (r->rx_bitmap & 0x01) ? ATCP_TRUE : ATCP_FALSE;
 }
 
@@ -224,7 +299,6 @@ atcp_status_t atcp_arq_receiver_get_ordered(atcp_arq_receiver_t *r, uint8_t *dat
     int total = 0;
     int delivered = 0;
 
-    /* 提取连续已收到的块，在消息边界（LAST_BLOCK）处停止 */
     while (r->rx_bitmap & 0x01) {
         int slot = r->expected_seq % ATCP_ARQ_MAX_WINDOW;
         if (!r->buffer[slot].valid)
@@ -239,7 +313,6 @@ atcp_status_t atcp_arq_receiver_get_ordered(atcp_arq_receiver_t *r, uint8_t *dat
         r->expected_seq++;
         r->rx_bitmap >>= 1;
 
-        /* 遇到消息末尾标志，停止提取，留给下次调用 */
         if (blk_flags & 0x02) /* ATCP_FLAG_LAST_BLOCK */
             break;
     }
@@ -252,4 +325,19 @@ void atcp_arq_receiver_reset(atcp_arq_receiver_t *r)
 {
     if (!r) return;
     memset(r, 0, sizeof(*r));
+}
+
+atcp_bool_t atcp_arq_receiver_should_ack(const atcp_arq_receiver_t *r, int ack_threshold)
+{
+    if (!r) return ATCP_FALSE;
+    /* 立即ACK条件: 累积帧数>=阈值 或 收到LAST_BLOCK */
+    if (r->pending_ack_count >= ack_threshold)
+        return ATCP_TRUE;
+    /* 检查最新收到的块是否有LAST_BLOCK标志 */
+    if (r->rx_bitmap & 0x01) {
+        int slot = r->expected_seq % ATCP_ARQ_MAX_WINDOW;
+        if (r->buffer[slot].valid && (r->buffer[slot].flags & 0x02))
+            return ATCP_TRUE;
+    }
+    return ATCP_FALSE;
 }
