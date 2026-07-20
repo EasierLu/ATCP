@@ -66,6 +66,12 @@ ATCP_API atcp_stats_t atcp_get_stats(const atcp_instance_t *inst);
 /* 获取音频缓冲区大小（float 个数）—— 平台层需保证缓冲区不小于此值 */
 ATCP_API int atcp_get_audio_buf_size(const atcp_instance_t *inst);
 
+/* 重置实例到IDLE状态（不销毁，可重新连接） */
+ATCP_API atcp_status_t atcp_reset(atcp_instance_t *inst);
+
+/* 获取链路质量评分(0-100) */
+ATCP_API int atcp_get_link_quality(const atcp_instance_t *inst);
+
 #ifdef __cplusplus
 }
 #endif

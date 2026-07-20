@@ -43,6 +43,14 @@ typedef struct {
     /* 心跳 */
     int heartbeatcp_interval_ms;  /* 心跳发送间隔(ms)，默认 3000 */
     int heartbeatcp_timeout_ms;   /* 心跳超时(ms)，默认 10000 */
+
+    /* 自动重连 */
+    int reconnect_max_attempts;   /* 最大重连次数，默认 5 */
+    int reconnect_backoff_ms;     /* 重连退避基数(ms)，默认 2000，指数退避 */
+
+    /* 自适应调制 */
+    int adaptive_modulation;      /* 是否启用自适应调制，默认 1(开启) */
+    float snr_margin_db;          /* SNR余量(dB)，默认 3.0 */
 } atcp_config_t;
 
 /* 返回包含所有默认值的配置 */
@@ -68,6 +76,10 @@ static inline atcp_config_t atcp_config_default(void)
     cfg.ack_repeat          = 2;
     cfg.heartbeatcp_interval_ms = 3000;
     cfg.heartbeatcp_timeout_ms  = 10000;
+    cfg.reconnect_max_attempts  = 5;
+    cfg.reconnect_backoff_ms    = 2000;
+    cfg.adaptive_modulation     = 1;
+    cfg.snr_margin_db           = 3.0f;
     return cfg;
 }
 

@@ -59,7 +59,7 @@ int main(void)
         TEST_ASSERT(base_seq == 0, "base_seq should be 0");
 
         /* sender 处理 ACK */
-        atcp_status_t s = atcp_arq_sender_process_ack(&sender, bitmap, base_seq);
+        atcp_status_t s = atcp_arq_sender_process_ack(&sender, bitmap, base_seq, 100);
         TEST_ASSERT(s == ATCP_OK, "process_ack should succeed");
         TEST_ASSERT(sender.base_seq == 4, "base_seq should advance to 4");
     }
@@ -100,7 +100,7 @@ int main(void)
         TEST_ASSERT((bitmap & 0x08) != 0, "bit3 should be set (seq 3 received)");
 
         /* sender 处理 ACK - 窗口不应滑过未确认的块2 */
-        atcp_arq_sender_process_ack(&sender, bitmap, base_seq);
+        atcp_arq_sender_process_ack(&sender, bitmap, base_seq, 100);
         TEST_ASSERT(sender.base_seq <= 2, "base_seq should not advance past unacked block 2");
     }
 
@@ -170,10 +170,10 @@ int main(void)
         int shrunk_size = sender.window_size;
         TEST_ASSERT(shrunk_size < 4, "window should have shrunk");
 
-        /* 收到有效ACK -> 窗口应恢复 */
-        atcp_arq_sender_process_ack(&sender, 0x0F, 0);
-        TEST_ASSERT(sender.window_size == 4,
-                    "window should recover to max after valid ACK");
+        /* 收到有效ACK -> 窗口应增加（AIMD加性增） */
+        atcp_arq_sender_process_ack(&sender, 0x0F, 0, 200);
+        TEST_ASSERT(sender.window_size > shrunk_size,
+                    "window should grow after valid ACK (AIMD)");
     }
 
     /* Test 5: 按序交付 */

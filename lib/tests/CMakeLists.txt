@@ -15,6 +15,9 @@ set(TEST_SOURCES
     test_frame_sync
     test_arq
     test_loopback
+    test_reconnect
+    test_adaptive_rate
+    test_arq_enhanced
 )
 
 foreach(test_name ${TEST_SOURCES})
