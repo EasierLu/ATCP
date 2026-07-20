@@ -155,12 +155,14 @@ ATCP/
 │   │   ├── coding/                # RS 纠错、CRC32、GF(256)
 │   │   └── link/                  # 帧结构、握手、ARQ、ACK、心跳
 │   └── tests/                     # 单元测试与集成测试
-└── simulator/                     # C# 三端仿真器
+└── simulator/                     # C# 仿真器 + WPF 控制中心
     ├── ATCP.Simulator.sln         # Visual Studio 解决方案
-    ├── SimCommon/                  # 公共库（P/Invoke 封装、TCP 音频传输）
-    ├── SimUpper/                   # 上位机仿真器
-    ├── SimMiddleware/              # 中继仿真器（TCP 代理）
-    └── SimLower/                   # 下位机仿真器
+    ├── SimCommon/                 # 公共库：P/Invoke、TCP 音频传输、信道损伤模型、
+    │                             #   可复用引擎、PRBS/FFT、跨进程遥测
+    ├── SimControlCenter/          # WPF 统一控制中心（图形界面）
+    ├── SimUpper/                  # 上位机仿真器（控制台，复用引擎）
+    ├── SimMiddleware/             # 中继 + 信道损伤注入
+    └── SimLower/                  # 下位机仿真器（控制台，复用引擎）
 ```
 
 ## 平台适配
@@ -182,21 +184,48 @@ ATCP/
 
 ## 仿真器
 
-ATCP 提供基于 C# 的三端仿真系统，通过 TCP 模拟音频信道，无需真实硬件即可验证协议栈功能：
+ATCP 提供基于 C# 的仿真套件，通过 TCP 模拟音频信道，**无需真实硬件即可验证协议栈与开展信道损伤实验**。除独立控制台工具外，还提供 **WPF 统一控制中心（图形界面）**。
 
 | 组件 | 说明 |
 |---|---|
-| **SimUpper** | 上位机仿真器 — 主动发起连接，发送/接收数据 |
-| **SimMiddleware** | 中继仿真器 — TCP 代理，转发上下位机之间的音频流 |
-| **SimLower** | 下位机仿真器 — 被动接受连接，回环通信 |
-| **SimCommon** | 公共库 — ATCP 原生 DLL 的 P/Invoke 封装 + TCP 音频传输层 |
+| **SimControlCenter** | WPF 统一控制中心。三个选项卡：**链路监控**（状态 / 信号强度 / RTT / 吞吐 / BER / 链路质量，带实时曲线）、**信道仿真**（损伤参数实时滑杆 + 波形/频谱）、**性能测试**（PRBS + SNR 扫描，CSV 导出）。进程内承载中间件，并将上/下位机作为隔离子进程启动。 |
+| **SimUpper** | 上位机仿真器 — 主动发起连接，发送/接收数据（文本回显或 PRBS 模式） |
+| **SimMiddleware** | 中继 + 上下位机之间的**信道损伤注入** |
+| **SimLower** | 下位机仿真器 — 被动接受连接，回显 / PRBS 校验 |
+| **SimCommon** | 公共库 — P/Invoke 封装、TCP 音频传输、可复用引擎、信道模型、PRBS/FFT、跨进程遥测 |
+
+### 信道损伤模型（SimMiddleware，可实时调节）
+
+中间件将字节流按 float32 音频波形解释，并施加可配置的物理层信道：
+
+- **高斯白噪声 (AWGN)** — 按目标 SNR 注入高斯噪声
+- **多径 / 频率选择性衰落** — 可配置抽头延迟线 FIR
+- **慢衰落** — Rayleigh / Rician 包络（多普勒 / K 因子）
+- **相位噪声与时钟抖动** — 分数延迟重采样（ppm / σ°）
+- **幅度失真** — tanh 软削波 + 增益 + 直流偏置
+- **AGC** — 移植自 `agc.c`（峰值攻击/释放）
+- **高精度过采样** — 1/2/4× 内部处理
+- 预设：Clean / MildIndoor / UrbanMultipath / Harsh
+
+### 运行
 
 ```bash
-# 使用 .NET CLI 构建
+# 1. 先构建核心库（生成 atcp.dll）
+cmake -B build && cmake --build build --config Release
+
+# 2. 构建仿真套件
 dotnet build simulator/ATCP.Simulator.sln -c Release
+
+# 3a. 图形界面：运行 SimControlCenter 并点“启动”
+#     （进程内承载中间件，并将 SimUpper/SimLower 作为子进程启动）
+
+# 3b. 或分别运行三个控制台（先启中间件）：
+#     SimMiddleware [--preset=Clean|MildIndoor|UrbanMultipath|Harsh] [--snr=<dB>]
+#     SimUpper [host] [--prbs]
+#     SimLower [host] [--prbs]
 ```
 
-> 仿真器依赖 ATCP 动态库（`atcp.dll`），需先编译核心库。
+> **说明：**ATCP 核心库为单实例 / 单进程设计（如全局 FFT plan），因此图形界面将上/下位机作为独立进程运行，并在进程内承载无 ATCP 依赖的中间件用于可视化。仿真器依赖 `atcp.dll`，需先编译核心库。
 
 ## 文档
 

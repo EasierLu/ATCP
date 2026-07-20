@@ -155,12 +155,14 @@ ATCP/
 │   │   ├── coding/                # RS FEC, CRC32, GF(256)
 │   │   └── link/                  # Framing, handshake, ARQ, ACK, heartbeat
 │   └── tests/                     # Unit tests & integration tests
-└── simulator/                     # C# three-node simulator
+└── simulator/                     # C# simulator + WPF control center
     ├── ATCP.Simulator.sln         # Visual Studio solution
-    ├── SimCommon/                  # Common library (P/Invoke wrappers, TCP audio transport)
-    ├── SimUpper/                   # Host simulator
-    ├── SimMiddleware/              # Relay simulator (TCP proxy)
-    └── SimLower/                   # Device simulator
+    ├── SimCommon/                 # Shared lib: P/Invoke, TCP audio transport, channel model,
+    │                             #   reusable engines, PRBS/FFT, cross-process telemetry
+    ├── SimControlCenter/          # WPF unified control center (GUI)
+    ├── SimUpper/                  # Host simulator (console, reuses engine)
+    ├── SimMiddleware/             # Relay + channel-impairment injection
+    └── SimLower/                  # Device simulator (console, reuses engine)
 ```
 
 ## Platform Porting
@@ -182,21 +184,48 @@ Using ATCP requires implementing three callbacks in `atcp_platform_t`:
 
 ## Simulator
 
-ATCP includes a C#-based three-node simulation system that uses TCP to emulate the audio channel, allowing protocol stack validation without real hardware:
+ATCP includes a C# simulation suite that emulates the audio channel over TCP, enabling protocol-stack validation and **channel-impairment experiments without real hardware**. It ships with a **WPF unified control center (GUI)** alongside the standalone console tools.
 
 | Component | Description |
 |---|---|
-| **SimUpper** | Host simulator — initiates connection, sends/receives data |
-| **SimMiddleware** | Relay simulator — TCP proxy forwarding audio streams between host and device |
-| **SimLower** | Device simulator — accepts connection, echo communication |
-| **SimCommon** | Common library — P/Invoke wrappers for the native ATCP DLL + TCP audio transport layer |
+| **SimControlCenter** | WPF unified control center. Three tabs: **Link Monitor** (state / signal strength / RTT / throughput / BER / link quality with live charts), **Channel Simulation** (live impairment sliders + waveform & spectrum), **Performance Test** (PRBS + SNR sweep, CSV export). Hosts the middleware in-process and launches host/device as isolated child processes. |
+| **SimUpper** | Host simulator — initiates connection, sends/receives data (text-echo or PRBS mode) |
+| **SimMiddleware** | Relay + **channel-impairment injection** between host and device |
+| **SimLower** | Device simulator — accepts connection, echo / PRBS verification |
+| **SimCommon** | Shared library — P/Invoke wrappers, TCP audio transport, reusable engines, channel model, PRBS/FFT, cross-process telemetry |
+
+### Channel-impairment model (SimMiddleware, live-tunable)
+
+The middleware interprets the byte stream as float32 audio waveforms and applies a configurable physical-layer channel:
+
+- **AWGN** — target-SNR-driven Gaussian noise
+- **Multipath / frequency-selective fading** — configurable tapped-delay-line FIR
+- **Slow fading** — Rayleigh / Rician envelope (Doppler / K-factor)
+- **Phase noise & clock jitter** — fractional-delay resampling (ppm / σ°)
+- **Amplitude distortion** — tanh soft-clip + gain + DC offset
+- **AGC** — ported from `agc.c` (attack/release peak tracking)
+- **High-precision oversampling** — 1/2/4× internal processing
+- Presets: Clean / MildIndoor / UrbanMultipath / Harsh
+
+### Running
 
 ```bash
-# Build with .NET CLI
+# 1. Build the core library first (produces atcp.dll)
+cmake -B build && cmake --build build --config Release
+
+# 2. Build the simulator suite
 dotnet build simulator/ATCP.Simulator.sln -c Release
+
+# 3a. GUI: run SimControlCenter and click Start
+#     (hosts the middleware in-process, launches SimUpper/SimLower as child processes)
+
+# 3b. Or run the three consoles separately (start middleware first):
+#     SimMiddleware [--preset=Clean|MildIndoor|UrbanMultipath|Harsh] [--snr=<dB>]
+#     SimUpper [host] [--prbs]
+#     SimLower [host] [--prbs]
 ```
 
-> The simulator depends on the ATCP shared library (`atcp.dll`); build the core library first.
+> **Note:** The ATCP core is single-instance / single-process by design (e.g. a global FFT plan), so the GUI runs the host and device as separate processes and hosts the impairment-free middleware in-process for visualization. The simulator depends on `atcp.dll`; build the core library first.
 
 ## Documentation
 
