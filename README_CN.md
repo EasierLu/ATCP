@@ -4,7 +4,7 @@
 [![Build](https://img.shields.io/badge/build-CMake%203.10%2B-green.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
-**中文** | [English](README.en.md)
+**中文** | [English](README.md)
 
 ATCP 是一个**纯 C99 实现、零外部依赖**的音频信道数据通信协议栈库。通过标准 3.5mm 音频接口（Speaker Out / Mic In），在 PC 与 MCU 之间建立双向数据通道，实现绕过网络层的隐蔽通信。
 
@@ -20,9 +20,12 @@ ATCP 是一个**纯 C99 实现、零外部依赖**的音频信道数据通信协
 
 - **零依赖**：纯 C99，可嵌入任意平台（裸机 / RTOS / 桌面）
 - **双向通信**：下行差分双声道 OFDM + 自适应 QAM（QPSK ~ 256-QAM），上行单声道固定 QPSK
-- **双重可靠性**：Reed-Solomon 前向纠错 + 滑动窗口 ARQ 选择性重传
+- **双重可靠性**：Reed-Solomon 前向纠错 + 滑动窗口 ARQ 选择性重传，AIMD 拥塞窗口与基于 RTT 的自适应超时
+- **自适应速率**：基于实时 SNR 动态切换 QAM 阶数（自动升/降阶），并通过速率变更帧通知对端
+- **自动重连与故障自愈**：基于心跳的断连检测、指数退避重连、链路劣化时运行时降阶
 - **高吞吐**：连续流模式下有效数据占比 ~90%，下行最高 ~95 kbps
-- **自适应握手**：四阶段协商采样率、QAM 阶数等参数，支持质量评估与自动降级
+- **热路径优化**：预计算 FFT 旋转因子表与 QAM 星座查找表，训练波形缓存
+- **自适应握手**：四阶段协商采样率、QAM 阶数等参数，基于真实链路质量（SNR）评估与自动降级
 - **非阻塞 API**：事件驱动设计，所有操作异步处理
 - **跨平台**：支持 Windows / Linux / STM32 / ESP32 等
 
@@ -32,7 +35,7 @@ ATCP 是一个**纯 C99 实现、零外部依赖**的音频信道数据通信协
 ┌───────────────────────────────┐
 │        应用层 (Application)    │  用户代码（文件传输、命令控制、加密等）
 ├───────────────────────────────┤
-│        链路层 (Link)           │  握手、心跳、帧封装、滑动窗口 ARQ
+│        链路层 (Link)           │  握手、心跳/自动重连、帧封装、ARQ（AIMD + 自适应超时）
 ├───────────────────────────────┤
 │        编码层 (Coding)         │  RS FEC 编解码、CRC32 校验
 ├───────────────────────────────┤
@@ -124,8 +127,10 @@ int main(void) {
 | `atcp_send(inst, data, len)` | 发送数据，非阻塞 |
 | `atcp_recv(inst, buf, len, &received)` | 接收数据 |
 | `atcp_tick(inst)` | 驱动协议栈（音频 I/O、帧同步、解调、ARQ、心跳） |
-| `atcp_get_state(inst)` | 获取当前连接状态 |
-| `atcp_get_stats(inst)` | 获取统计信息（BER、SNR、吞吐量等） |
+| `atcp_get_state(inst)` | 获取当前连接状态（含 `ATCP_STATE_RECONNECTING`） |
+| `atcp_get_stats(inst)` | 获取统计信息（BER、SNR、吞吐、RTT、重连次数、链路质量等） |
+| `atcp_get_link_quality(inst)` | 获取综合链路质量评分（0–100） |
+| `atcp_reset(inst)` | 重置实例到 IDLE（无需销毁重建即可重连） |
 | `atcp_get_audio_buf_size(inst)` | 获取音频缓冲区所需大小（float 个数） |
 
 ## 项目结构

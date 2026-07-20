@@ -4,7 +4,7 @@
 [![Build](https://img.shields.io/badge/build-CMake%203.10%2B-green.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
-[中文](README.md) | **English**
+[中文](README_CN.md) | **English**
 
 ATCP is a **pure C99, zero-dependency** audio-channel data communication protocol stack library. It establishes a bidirectional data link between a PC and an MCU over a standard 3.5 mm audio interface (Speaker Out / Mic In), enabling covert communication that bypasses the network layer.
 
@@ -20,9 +20,12 @@ ATCP is a **pure C99, zero-dependency** audio-channel data communication protoco
 
 - **Zero Dependencies** — Pure C99; embeddable on any platform (bare-metal / RTOS / desktop)
 - **Bidirectional** — Downlink: differential stereo OFDM + adaptive QAM (QPSK–256-QAM); Uplink: mono fixed QPSK
-- **Dual Reliability** — Reed-Solomon FEC + sliding-window ARQ with selective retransmission
+- **Dual Reliability** — Reed-Solomon FEC + sliding-window ARQ with selective retransmission, AIMD congestion window, and RTT-based adaptive timeout
+- **Adaptive Rate** — Real-time SNR-driven QAM order switching (automatic up/down-grade) with peer notification via rate-change frames
+- **Auto Reconnect & Self-Healing** — Heartbeat-based disconnection detection, exponential-backoff reconnection, and runtime modulation fallback on link degradation
 - **High Throughput** — ~90% effective data ratio in streaming mode; up to ~95 kbps downlink
-- **Adaptive Handshake** — 4-phase negotiation of sample rate, QAM order, etc., with quality assessment and automatic fallback
+- **Optimized Hot Path** — Precomputed FFT twiddle tables and QAM constellation lookup tables; cached training waveforms
+- **Adaptive Handshake** — 4-phase negotiation of sample rate, QAM order, etc., with real link-quality (SNR) assessment and automatic fallback
 - **Non-blocking API** — Event-driven design; all operations are asynchronous
 - **Cross-platform** — Windows / Linux / STM32 / ESP32 and more
 
@@ -32,7 +35,7 @@ ATCP is a **pure C99, zero-dependency** audio-channel data communication protoco
 ┌───────────────────────────────┐
 │     Application Layer         │  User code (file transfer, command control, encryption, etc.)
 ├───────────────────────────────┤
-│     Link Layer                │  Handshake, heartbeat, framing, sliding-window ARQ
+│     Link Layer                │  Handshake, heartbeat/auto-reconnect, framing, ARQ (AIMD + adaptive timeout)
 ├───────────────────────────────┤
 │     Coding Layer              │  RS FEC encoding/decoding, CRC32 checksum
 ├───────────────────────────────┤
@@ -124,8 +127,10 @@ int main(void) {
 | `atcp_send(inst, data, len)` | Send data, non-blocking |
 | `atcp_recv(inst, buf, len, &received)` | Receive data |
 | `atcp_tick(inst)` | Drive the protocol stack (audio I/O, frame sync, demodulation, ARQ, heartbeat) |
-| `atcp_get_state(inst)` | Get current connection state |
-| `atcp_get_stats(inst)` | Get statistics (BER, SNR, throughput, etc.) |
+| `atcp_get_state(inst)` | Get current connection state (incl. `ATCP_STATE_RECONNECTING`) |
+| `atcp_get_stats(inst)` | Get statistics (BER, SNR, throughput, RTT, reconnect count, link quality, etc.) |
+| `atcp_get_link_quality(inst)` | Get composite link-quality score (0–100) |
+| `atcp_reset(inst)` | Reset instance back to IDLE (reconnectable without destroy/recreate) |
 | `atcp_get_audio_buf_size(inst)` | Get required audio buffer size (number of floats) |
 
 ## Project Structure
