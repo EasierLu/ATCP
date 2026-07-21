@@ -35,6 +35,8 @@ static uint32_t g_now_ms = 0;
 /* 真实感速率限制（可调）：设大值=整帧交付(近似 TCP 传输，接收端一次读到整帧)。 */
 #define TICK_BUDGET (1 << 30)
 static int g_bud_a2b, g_bud_b2a;
+static int g_rate_limit = 0;   /* >0: 每 tick 每方向最多传输的样本数(实时限速)；0=整帧不限速 */
+static long g_tx_a2b = 0;       /* A->B 已传输的单声道样本数(按空口时间计吞吐) */
 #define MP_HIST 48   /* 多径 FIR 历史长度（应 > 最大抽头延迟） */
 
 /* ================= 浮点 FIFO ================= */
@@ -167,6 +169,7 @@ static int cb_write(const float *s, int n, int ch_count, void *ud)
         impair(ch, mono, allow, ep->is_a);
         fifo_push(ep->is_a ? &ch->a2b : &ch->b2a, mono, allow);
         *bud -= allow;
+        if (ep->is_a) g_tx_a2b += allow;
     }
     return allow;   /* 部分写入：实例保留剩余下 tick 继续（背压） */
 }
@@ -195,8 +198,10 @@ static atcp_config_t fast_cfg(void)
 /* 推进一个 tick：重置本 tick 的信道预算 + 时间 + 依次驱动两实例 */
 static void tick_both(atcp_instance_t *a, atcp_instance_t *b)
 {
-    g_bud_a2b = TICK_BUDGET; g_bud_b2a = TICK_BUDGET;
-    g_now_ms += STEP_MS;
+    int lim = (g_rate_limit > 0) ? g_rate_limit : TICK_BUDGET;
+    g_bud_a2b = lim; g_bud_b2a = lim;
+    /* 限速时，虚拟时钟按空口时间(样本/采样率)推进，使 ARQ 超时与真实 RTT 一致；否则用 STEP_MS */
+    g_now_ms += (g_rate_limit > 0) ? (uint32_t)((long)g_rate_limit * 1000 / 44100) : STEP_MS;
     atcp_tick(a);
     atcp_tick(b);
 }
@@ -421,6 +426,52 @@ static void scenario_fading(void)
     }
 }
 
+static void scenario_throughput(void)
+{
+    printf("\n=== 场景8: 吞吐(尽量跑满理论速度) — 单向 A->B 满负荷, 按空口时间计 goodput ===\n");
+    g_rate_limit = 2720;   /* 一整帧/tick(帧对齐，避免子符号块使 AGC/解调失稳)；tick_both 同步按空口时间推进时钟 */
+    pair_t P; pair_make(&P, 200.0);          /* 干净信道测上限 */
+    int t = wait_connected(P.a, P.b, 8000);
+    CHECK(t >= 0, "吞吐测试初始连接");
+    if (t < 0) { g_rate_limit = 0; pair_free(&P); return; }
+
+    /* 满负荷单向发送 A->B，计量 B 交付字节 */
+    uint8_t payload[2048];
+    for (int i = 0; i < (int)sizeof(payload); i++) payload[i] = (uint8_t)(i * 31 + 7);
+    g_tx_a2b = 0;   /* 连接后开始计量空口时间 */
+    long delivered = 0;
+    uint8_t buf[4096]; size_t got;
+    int ticks = 4000;
+    for (int i = 0; i < ticks; i++) {
+        atcp_send(P.a, payload, sizeof(payload));   /* 满负荷：tx 空闲即再灌入(BUSY 时忽略) */
+        tick_both(P.a, P.b);
+        while (atcp_recv(P.b, buf, sizeof(buf), &got) == ATCP_OK && got > 0) delivered += (long)got;
+    }
+    double airtime_s = (double)g_tx_a2b / 44100.0;   /* A 已发射的空口时长 */
+    double ach_kbps = airtime_s > 0 ? delivered * 8.0 / airtime_s / 1000.0 : 0;
+
+    /* 理论上限(链路层有效载荷, 按当前协商的 QAM 阶数) */
+    atcp_config_t cfg = fast_cfg();
+    int n_subs = cfg.sub_high - cfg.sub_low + 1;
+    int qam = atcp_get_stats(P.a).qam_order_current; if (qam < 4) qam = cfg.qam_order;
+    int bps = 0; { int tmp = qam; while (tmp > 1) { bps++; tmp >>= 1; } }
+    int symbol_samples = cfg.n_fft + cfg.cp_len;
+    int n_data = ((255 * 8 + bps - 1) / bps + n_subs - 1) / n_subs;
+    double sym_per_s = (double)cfg.sample_rate / symbol_samples;
+    double code_rate = (255.0 - cfg.rs_nsym) / 255.0;
+    double frame_eff = (double)n_data / (cfg.n_train + n_data);
+    double theo_kbps = (double)n_subs * bps * sym_per_s * code_rate * frame_eff / 1000.0;
+
+    printf("  QAM=%d 理论上限≈%.1f kbps, 实测 goodput=%.1f kbps (%.0f%%), 交付=%ld B, 空口=%.1fs, 重传=%u  [B: state=%d frames_rx=%u snr=%.1f]\n",
+           qam, theo_kbps, ach_kbps, theo_kbps > 0 ? ach_kbps / theo_kbps * 100.0 : 0, delivered, airtime_s,
+           atcp_get_stats(P.a).retransmit_count,
+           (int)atcp_get_state(P.b), atcp_get_stats(P.b).frames_received, atcp_get_stats(P.b).snr_db);
+    CHECK(delivered >= 2048 && atcp_get_state(P.b) == ATCP_STATE_CONNECTED,
+          "满负荷压力下应持续交付且链路存活");
+    g_rate_limit = 0;
+    pair_free(&P);
+}
+
 static void scenario_stress(double snr, const char *label)
 {
     printf("\n=== 场景4: 持续压力(双向连续发送) [%s SNR=%.0f] ===\n", label, snr);
@@ -463,8 +514,9 @@ static void scenario_stress(double snr, const char *label)
     pair_free(&P);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "tp") == 0) { scenario_throughput(); printf("\n(tp) %d passed, %d failed\n", g_pass, g_fail); return g_fail > 0 ? 1 : 0; }
     printf("################ ATCP 链路鲁棒性测试 ################\n");
     scenario_clean();
     scenario_blackout();
@@ -473,6 +525,7 @@ int main(void)
     scenario_multipath();
     scenario_distortion();
     scenario_fading();
+    scenario_throughput();
     scenario_stress(200.0, "clean");
     scenario_stress(26.0, "awgn26");
     printf("\n################ %d passed, %d failed ################\n", g_pass, g_fail);

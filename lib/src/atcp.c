@@ -998,16 +998,28 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             { atcp_arq_block_t retx[ATCP_ARQ_MAX_WINDOW];
               int n_retx = atcp_arq_sender_check_timeout(&inst->arq_sender, now, retx, ATCP_ARQ_MAX_WINDOW);
               if (n_retx > 0) {
-                  uint8_t pl[300]; int pll=0;
-                  atcp_frame_build_payload(ATCP_FRAME_DATA, retx[0].seq, retx[0].data, (uint16_t)retx[0].data_len, 0, pl, 300, &pll);
-                  inst_encode_and_modulate(inst, pl, pll, ATCP_FALSE);
-                  inst->stats.retransmit_count++;
+                  /* check_timeout 已将返回的所有块标记为已重发(retx_count++/send_time)；
+                   * 必须实际发送全部，否则被标记但未发送的块会虚增 retx_count
+                   * → 未实际重传即提前触顶丢弃 → base_seq 卡死、交付空洞停滞。 */
+                  for (int r = 0; r < n_retx; r++) {
+                      uint8_t pl[300]; int pll=0;
+                      atcp_frame_build_payload(ATCP_FRAME_DATA, retx[r].seq, retx[r].data, (uint16_t)retx[r].data_len, 0, pl, 300, &pll);
+                      inst_encode_and_modulate(inst, pl, pll, ATCP_FALSE);
+                      inst->stats.retransmit_count++;
+                  }
                   continue;
               }
             }
             if (inst->tx_data_len > 0 && inst->tx_data_pos < inst->tx_data_len && !atcp_arq_sender_window_full(&inst->arq_sender)) {
                 int rem = inst->tx_data_len - inst->tx_data_pos;
-                int chunk = (rem < ATCP_ARQ_MAX_BLOCK_SIZE) ? rem : ATCP_ARQ_MAX_BLOCK_SIZE;
+                /* 单帧数据上限：确保 帧头(10) + 数据 ≤ 一个 RS 块可用载荷。
+                 * RS 单块可用载荷 = (255 - rs_nsym) - 1，其中 1 字节为 RS 长度前缀。
+                 * 使每帧恰为一个 RS 块，接收端 n_data_expected(按单块计算) 才能匹配，
+                 * 避免溢出到第二个 RS 块而被接收端截断、解析失败。 */
+                int max_frame_data = (255 - inst->config.rs_nsym - 1) - ATCP_FRAME_HEADER_SIZE;
+                if (max_frame_data < 16) max_frame_data = 16;
+                if (max_frame_data > ATCP_ARQ_MAX_BLOCK_SIZE) max_frame_data = ATCP_ARQ_MAX_BLOCK_SIZE;
+                int chunk = (rem < max_frame_data) ? rem : max_frame_data;
                 atcp_arq_sender_submit(&inst->arq_sender, &inst->tx_data_buf[inst->tx_data_pos], chunk, inst->tx_seq);
                 uint8_t pl[300]; int pll=0; uint8_t flags=0;
                 if (inst->tx_data_pos + chunk >= inst->tx_data_len) flags |= ATCP_FLAG_LAST_BLOCK;
