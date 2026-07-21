@@ -35,6 +35,7 @@ static uint32_t g_now_ms = 0;
 /* 真实感速率限制（可调）：设大值=整帧交付(近似 TCP 传输，接收端一次读到整帧)。 */
 #define TICK_BUDGET (1 << 30)
 static int g_bud_a2b, g_bud_b2a;
+#define MP_HIST 48   /* 多径 FIR 历史长度（应 > 最大抽头延迟） */
 
 /* ================= 浮点 FIFO ================= */
 #define FIFO_CAP (1 << 20)
@@ -66,6 +67,11 @@ typedef struct {
     int block_a2b;     /* 1 = 仅阻断 A->B */
     int block_b2a;     /* 1 = 仅阻断 B->A */
     uint32_t rng;
+    /* 多径 FIR（频率选择性），各方向独立历史 */
+    int mp_n; int mp_delay[8]; double mp_gain[8];
+    float mp_hist_a2b[MP_HIST], mp_hist_b2a[MP_HIST];
+    /* 幅度失真 */
+    int dist_en; double gain_lin, clip;
 } channel_t;
 
 static float gauss(channel_t *ch)
@@ -75,15 +81,45 @@ static float gauss(channel_t *ch)
     if (u1 < 1e-7f) u1 = 1e-7f;
     return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
 }
-static void impair(channel_t *ch, float *mono, int n)
+static void apply_multipath(channel_t *ch, float *mono, int n, int is_a)
 {
-    if (ch->snr_db >= 100.0) return;
-    double p = 0; for (int i = 0; i < n; i++) p += (double)mono[i] * mono[i];
-    p /= (n > 0 ? n : 1);
-    if (p < 1e-12) return;
-    double npow = p / pow(10.0, ch->snr_db / 10.0);
-    float nstd = (float)sqrt(npow);
-    for (int i = 0; i < n; i++) mono[i] += nstd * gauss(ch);
+    if (ch->mp_n <= 1) return;   /* 仅直达径 → 无多径 */
+    float *hist = is_a ? ch->mp_hist_a2b : ch->mp_hist_b2a;
+    static float ybuf[65536];
+    for (int i = 0; i < n; i++) {
+        double acc = 0;
+        for (int k = 0; k < ch->mp_n; k++) {
+            int j = i - ch->mp_delay[k];
+            float x = (j >= 0) ? mono[j] : hist[MP_HIST + j];
+            acc += ch->mp_gain[k] * x;
+        }
+        ybuf[i] = (float)acc;
+    }
+    if (n >= MP_HIST) memcpy(hist, mono + (n - MP_HIST), MP_HIST * sizeof(float));
+    else { memmove(hist, hist + n, (MP_HIST - n) * sizeof(float)); memcpy(hist + (MP_HIST - n), mono, (size_t)n * sizeof(float)); }
+    memcpy(mono, ybuf, (size_t)n * sizeof(float));
+}
+
+static void impair(channel_t *ch, float *mono, int n, int is_a)
+{
+    apply_multipath(ch, mono, n, is_a);   /* 多径 */
+    if (ch->dist_en) {                     /* 幅度失真：增益 + tanh 软削波 */
+        double c = ch->clip;
+        for (int i = 0; i < n; i++) {
+            float v = (float)(mono[i] * ch->gain_lin);
+            if (c > 0) v = (float)(c * tanh(v / c));
+            mono[i] = v;
+        }
+    }
+    if (ch->snr_db < 100.0) {              /* AWGN */
+        double p = 0; for (int i = 0; i < n; i++) p += (double)mono[i] * mono[i];
+        p /= (n > 0 ? n : 1);
+        if (p >= 1e-12) {
+            double npow = p / pow(10.0, ch->snr_db / 10.0);
+            float nstd = (float)sqrt(npow);
+            for (int i = 0; i < n; i++) mono[i] += nstd * gauss(ch);
+        }
+    }
 }
 
 /* ================= 端点 ================= */
@@ -104,7 +140,7 @@ static int cb_write(const float *s, int n, int ch_count, void *ud)
     int *bud = ep->is_a ? &g_bud_a2b : &g_bud_b2a;
     int allow = n; if (allow > *bud) allow = *bud; if (allow < 0) allow = 0;
     if (allow > 0) {
-        impair(ch, mono, allow);
+        impair(ch, mono, allow, ep->is_a);
         fifo_push(ep->is_a ? &ch->a2b : &ch->b2a, mono, allow);
         *bud -= allow;
     }
@@ -308,6 +344,39 @@ static void scenario_blackout_asym(void)
     pair_free(&P);
 }
 
+static void scenario_multipath(void)
+{
+    printf("\n=== 场景5: 多径(频率选择性) + AWGN ===\n");
+    int    d0[4] = {0, 3, 7, 0};   double g0[4] = {1.0, 0.35, 0.15, 0};
+    int    d1[4] = {0, 4, 9, 17};  double g1[4] = {1.0, 0.5, 0.32, 0.18};
+    struct { const char *name; int n; int *d; double *g; double snr; } cfgs[] = {
+        { "MildIndoor-taps(0,3,7)  24dB", 3, d0, g0, 24.0 },
+        { "Urban-taps(0,4,9,17)    22dB", 4, d1, g1, 22.0 },
+    };
+    for (int c = 0; c < 2; c++) {
+        pair_t P; pair_make(&P, cfgs[c].snr);
+        P.ch.mp_n = cfgs[c].n;
+        for (int k = 0; k < cfgs[c].n; k++) { P.ch.mp_delay[k] = cfgs[c].d[k]; P.ch.mp_gain[k] = cfgs[c].g[k]; }
+        int t = wait_connected(P.a, P.b, 5000);
+        int deliv = (t >= 0) ? deliver_ok(P.a, P.b, "multipath-payload-0123456789", 1500) : 0;
+        printf("  %s: 连接=%s 交付=%s (A.snr=%.1f)\n", cfgs[c].name, t >= 0 ? "OK" : "FAIL", deliv ? "OK" : "FAIL", atcp_get_stats(P.a).snr_db);
+        CHECK(t >= 0 && deliv, cfgs[c].name);
+        pair_free(&P);
+    }
+}
+
+static void scenario_distortion(void)
+{
+    printf("\n=== 场景6: 幅度失真(增益+软削波) + AWGN ===\n");
+    pair_t P; pair_make(&P, 26.0);
+    P.ch.dist_en = 1; P.ch.gain_lin = 1.5; P.ch.clip = 0.9;
+    int t = wait_connected(P.a, P.b, 5000);
+    int deliv = (t >= 0) ? deliver_ok(P.a, P.b, "distortion-payload-abcdefghij", 1500) : 0;
+    printf("  gain=1.5 clip=0.9 26dB: 连接=%s 交付=%s (A.snr=%.1f)\n", t >= 0 ? "OK" : "FAIL", deliv ? "OK" : "FAIL", atcp_get_stats(P.a).snr_db);
+    CHECK(t >= 0 && deliv, "幅度失真下应连接并交付");
+    pair_free(&P);
+}
+
 static void scenario_stress(double snr, const char *label)
 {
     printf("\n=== 场景4: 持续压力(双向连续发送) [%s SNR=%.0f] ===\n", label, snr);
@@ -357,6 +426,8 @@ int main(void)
     scenario_blackout();
     scenario_blackout_asym();
     scenario_awgn();
+    scenario_multipath();
+    scenario_distortion();
     scenario_stress(200.0, "clean");
     scenario_stress(26.0, "awgn26");
     printf("\n################ %d passed, %d failed ################\n", g_pass, g_fail);
