@@ -31,7 +31,7 @@
 
 #include <stdlib.h>
 #include <string.h>
-#ifdef ATCP_DEBUG
+#if defined(ATCP_DEBUG) || defined(ATCP_RECON_DEBUG)
 #include <stdio.h>
 #endif
 
@@ -63,6 +63,7 @@ static void init_bit_tables(void)
 /* 链路质量监控阈值 */
 #define CRC_FAIL_DEGRADE_THRESHOLD  5   /* 连续CRC失败N次后降级 */
 #define CRC_FAIL_RECONNECT_THRESHOLD 15 /* 连续CRC失败N次后重连 */
+#define CONNECT_TIMEOUT_MS          5000 /* CONNECTING 握手停滞超时(ms)，超时则退避重连，防止卡死 */
 #define SUCCESS_UPGRADE_THRESHOLD   20  /* 连续成功N帧后尝试升阶 */
 #define SNR_EMA_ALPHA              0.2f /* SNR EMA 平滑系数 */
 #define ACK_DELAY_THRESHOLD          3  /* 延迟ACK：累计N帧或遇LAST_BLOCK才发送 */
@@ -125,6 +126,8 @@ struct atcp_instance {
     int reconnect_attempts;
     uint32_t reconnect_timer;
     atcp_bool_t auto_reconnect;
+    atcp_bool_t was_initiator;   /* 初始角色(发起=TRUE/接受=FALSE)，重连时保持角色对称，避免双发起方无法收敛 */
+    uint32_t connecting_since;   /* 进入 CONNECTING 的时间戳，用于握手超时重试(防卡死) */
 
     /* 自适应调制 */
     int current_qam_order;    /* 当前使用的QAM阶数 */
@@ -318,24 +321,31 @@ static void inst_reset_link_state(atcp_instance_t *inst)
     inst->pending_rate_notify = 0;
 }
 
-/* 发起重连握手 */
+/* 发起重连握手（保持初始角色：原发起方重发 Phase1，原接受方回到 accept 等待） */
 static void inst_start_reconnect(atcp_instance_t *inst)
 {
     inst_reset_link_state(inst);
     inst->state = ATCP_STATE_CONNECTING;
-    inst->is_initiator = ATCP_TRUE;
+    inst->is_initiator = inst->was_initiator; /* 关键：保持角色对称，避免双方都成为发起方导致握手无法收敛 */
+    inst->current_qam_order = inst->config.qam_order; /* 从基础调制重新协商，握手用 QPSK */
     atcp_handshake_init(&inst->handshake, &inst->config);
 
-    uint8_t hs_msg[256];
-    int hs_len = 0;
-    atcp_handshake_initiate(&inst->handshake, hs_msg, &hs_len);
+    if (inst->platform.get_time_ms)
+        inst->connecting_since = inst->platform.get_time_ms(inst->platform.user_data);
 
-    uint8_t payload[300];
-    int payload_len = 0;
-    atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
-                            hs_msg, (uint16_t)hs_len, 0,
-                            payload, (int)sizeof(payload), &payload_len);
-    inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
+    if (inst->was_initiator) {
+        uint8_t hs_msg[256];
+        int hs_len = 0;
+        atcp_handshake_initiate(&inst->handshake, hs_msg, &hs_len);
+
+        uint8_t payload[300];
+        int payload_len = 0;
+        atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
+                                hs_msg, (uint16_t)hs_len, 0,
+                                payload, (int)sizeof(payload), &payload_len);
+        inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
+    }
+    /* 原接受方：握手保持 IDLE，等待对端 Phase1(QPSK)，不主动发送 */
 }
 
 /* 处理接收到的帧数据 */
@@ -365,6 +375,7 @@ static void inst_process_received_frame(atcp_instance_t *inst,
             inst->current_qam_order = inst->config.qam_order;
             inst->connect_time_ms = now;
             inst->reconnect_attempts = 0;
+            inst->connecting_since = 0;
         }
         break;
     }
@@ -519,7 +530,7 @@ atcp_instance_t *atcp_create(const atcp_config_t *config, const atcp_platform_t 
     atcp_heartbeatcp_init(&inst->heartbeat,
                       (uint32_t)inst->config.heartbeatcp_interval_ms,
                       (uint32_t)inst->config.heartbeatcp_timeout_ms);
-    atcp_arq_sender_init(&inst->arq_sender, ATCP_ARQ_MAX_WINDOW,
+    atcp_arq_sender_init(&inst->arq_sender, ATCP_ARQ_RX_WINDOW,
                        (uint32_t)inst->config.ack_timeout_ms,
                        inst->config.max_ack_miss);
     atcp_arq_receiver_init(&inst->arq_receiver);
@@ -559,6 +570,7 @@ atcp_status_t atcp_connect(atcp_instance_t *inst)
         return ATCP_ERR_BUSY;
 
     inst->is_initiator = ATCP_TRUE;
+    inst->was_initiator = ATCP_TRUE;
     atcp_handshake_init(&inst->handshake, &inst->config);
 
     uint8_t hs_msg[256];
@@ -578,6 +590,8 @@ atcp_status_t atcp_connect(atcp_instance_t *inst)
 
     inst->state = ATCP_STATE_CONNECTING;
     inst->reconnect_attempts = 0;
+    if (inst->platform.get_time_ms)
+        inst->connecting_since = inst->platform.get_time_ms(inst->platform.user_data);
     return ATCP_OK;
 }
 
@@ -588,8 +602,11 @@ atcp_status_t atcp_accept(atcp_instance_t *inst)
         return ATCP_ERR_BUSY;
 
     inst->is_initiator = ATCP_FALSE;
+    inst->was_initiator = ATCP_FALSE;
     atcp_handshake_init(&inst->handshake, &inst->config);
     inst->state = ATCP_STATE_CONNECTING;
+    if (inst->platform.get_time_ms)
+        inst->connecting_since = inst->platform.get_time_ms(inst->platform.user_data);
     return ATCP_OK;
 }
 
@@ -757,6 +774,14 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             int n_data_expected = ((rs_block_bits + bps - 1) / bps + n_subs - 1) / n_subs;
             int demod_count = 0;
 
+            /* 整帧未到齐且缓冲区未满 → 等待累积，本 tick 不做部分解调。
+             * 每帧固定为 (n_train + n_data_expected) 个符号（载荷始终编码为整数个 RS 块），
+             * 若在样本尚未到齐时就部分解调并按 demod_end 消费，会把缓冲错位，
+             * 导致下次帧同步锁到数据符号上 → 信道估计/SNR 变垃圾 → 解码持续失败。 */
+            if (data_offset + n_data_expected * symbol_samples > inst->audio_in_len
+                && inst->audio_in_len < inst->audio_buf_size) {
+                /* 保持 detected 与 frame_offset 不变，下个 tick 累积更多样本后再解调 */
+            } else {
             while (demod_end + symbol_samples <= inst->audio_in_len && demod_count < n_data_expected) {
                 atcp_complex_t rx_data[256], eq_data[256];
                 atcp_ofdm_demodulate(&inst->audio_in_buf[demod_end], cfg, rx_data, n_subs);
@@ -796,6 +821,10 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
                             inst->stats.consecutive_crc_fail = 0;
                         }
                         if (inst->stats.consecutive_crc_fail >= CRC_FAIL_RECONNECT_THRESHOLD && inst->state == ATCP_STATE_CONNECTED) {
+#ifdef ATCP_RECON_DEBUG
+                            fprintf(stderr, "[RECON] init=%d CRC-fail=%d snr_ema=%.1f -> RECONNECTING\n",
+                                    inst->is_initiator, inst->stats.consecutive_crc_fail, inst->snr_ema);
+#endif
                             inst->state = ATCP_STATE_RECONNECTING; inst->reconnect_timer = now;
                         }
                         int qpsk_d = ((rs_block_bits+1)/2 + n_subs-1)/n_subs;
@@ -822,6 +851,7 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
                     inst->audio_in_sync_pos = remaining;
                 }
             }
+            }  /* end: 整帧到齐后才解调 */
         } else if (inst->audio_in_len >= inst->audio_buf_size) {
             inst->audio_in_len = 0; inst->audio_in_sync_pos = 0;
             atcp_frame_sync_reset(&inst->frame_sync);
@@ -876,6 +906,7 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
                 inst->current_qam_order = inst->config.qam_order;
                 inst->connect_time_ms = now;
                 inst->reconnect_attempts = 0;
+                inst->connecting_since = 0;
             }
         }
     }
@@ -895,6 +926,10 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
         }
 
         if (atcp_heartbeatcp_is_timeout(&inst->heartbeat, now)) {
+#ifdef ATCP_RECON_DEBUG
+            fprintf(stderr, "[RECON] init=%d HB-timeout now=%u last_rx=%u snr_ema=%.1f -> RECONNECTING\n",
+                    inst->is_initiator, now, inst->heartbeat.last_rx_time_ms, inst->snr_ema);
+#endif
             if (inst->auto_reconnect) { inst->state = ATCP_STATE_RECONNECTING; inst->reconnect_timer = now; }
             else { inst->state = ATCP_STATE_DISCONNECTED; return ATCP_ERR_TIMEOUT; }
         }
@@ -980,6 +1015,19 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             if (written > 0) inst->audio_out_pos += written*2;
         }
         if (inst->audio_out_pos >= inst->audio_out_len) { inst->audio_out_len=0; inst->audio_out_pos=0; }
+    }
+
+    /* === 7. CONNECTING 握手停滞超时保护：防止握手卡死，超时则退避重连(发起方会重发 Phase1) === */
+    if (inst->state == ATCP_STATE_CONNECTING && inst->connecting_since != 0 &&
+        (uint32_t)(now - inst->connecting_since) > (uint32_t)CONNECT_TIMEOUT_MS) {
+#ifdef ATCP_RECON_DEBUG
+        fprintf(stderr, "[RECON] init=%d CONNECTING-timeout -> RECONNECTING\n", inst->is_initiator);
+#endif
+        if (inst->auto_reconnect && inst->reconnect_attempts < inst->config.reconnect_max_attempts) {
+            inst->state = ATCP_STATE_RECONNECTING; inst->reconnect_timer = now;
+        } else {
+            inst->state = ATCP_STATE_DISCONNECTED; return ATCP_ERR_TIMEOUT;
+        }
     }
     return ATCP_OK;
 }

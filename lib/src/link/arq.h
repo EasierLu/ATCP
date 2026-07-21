@@ -3,6 +3,7 @@
 #include "../../include/atcp/types.h"
 
 #define ATCP_ARQ_MAX_WINDOW 16
+#define ATCP_ARQ_RX_WINDOW 8      /* 接收端窗口(受 8 位 rx_bitmap 限制)；发送窗口不得超过它，否则超窗块会被接收端持续拒收→重传耗尽被丢弃→接收序列永久空洞→交付停滞 */
 #define ATCP_ARQ_MAX_BLOCK_SIZE 256
 #define ATCP_ARQ_MIN_WINDOW 2
 #define ATCP_ARQ_MAX_RETX_PER_BLOCK 5

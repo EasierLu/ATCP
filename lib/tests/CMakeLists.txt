@@ -18,6 +18,7 @@ set(TEST_SOURCES
     test_reconnect
     test_adaptive_rate
     test_arq_enhanced
+    test_link_robustness
 )
 
 foreach(test_name ${TEST_SOURCES})

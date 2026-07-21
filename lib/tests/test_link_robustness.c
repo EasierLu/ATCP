@@ -1,0 +1,364 @@
+/*
+ * test_link_robustness.c - 两实例端到端链路鲁棒性测试
+ *
+ * 通过“内存声道”把两个 ATCP 实例连起来：
+ *   发送端 audio_write 输出交错立体声(diff 编码) → diff 解码回单声道基带
+ *   → 施加可控损伤(AWGN / 断链) → 推入方向 FIFO → 接收端 audio_read 取出。
+ * 单线程虚拟时钟驱动，确定性、可复现。
+ *
+ * 覆盖场景：
+ *   1. 干净连接 + 双向数据交付
+ *   2. 链路中断(blackout)后自动重连恢复   <- 重连核心
+ *   3. AWGN 不同 SNR 下连接与交付
+ *   4. 持续压力(双向连续发送) 不崩溃、链路存活/恢复
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "atcp/atcp.h"
+#include "atcp/config.h"
+#include "atcp/platform.h"
+#include "atcp/types.h"
+#include "physical/diff_signal.h"
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, msg) do { \
+    if (cond) { g_pass++; printf("  [PASS] %s\n", msg); } \
+    else { g_fail++; printf("  [FAIL] %s\n", msg); } \
+} while (0)
+
+/* ================= 虚拟时钟 + 信道速率预算 ================= */
+static uint32_t g_now_ms = 0;
+#define STEP_MS 10
+/* 真实感速率限制（可调）：设大值=整帧交付(近似 TCP 传输，接收端一次读到整帧)。 */
+#define TICK_BUDGET (1 << 30)
+static int g_bud_a2b, g_bud_b2a;
+
+/* ================= 浮点 FIFO ================= */
+#define FIFO_CAP (1 << 20)
+typedef struct { float *buf; int head, tail; } fifo_t;
+static void fifo_init(fifo_t *f) { f->buf = (float *)malloc(sizeof(float) * FIFO_CAP); f->head = f->tail = 0; }
+static void fifo_free(fifo_t *f) { free(f->buf); f->buf = NULL; }
+static void fifo_clear(fifo_t *f) { f->head = f->tail = 0; }
+static void fifo_push(fifo_t *f, const float *s, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int nt = (f->tail + 1) % FIFO_CAP;
+        if (nt == f->head) f->head = (f->head + 1) % FIFO_CAP; /* 满则丢最旧 */
+        f->buf[f->tail] = s[i];
+        f->tail = nt;
+    }
+}
+static int fifo_pop(fifo_t *f, float *s, int n)
+{
+    int i = 0;
+    while (i < n && f->head != f->tail) { s[i++] = f->buf[f->head]; f->head = (f->head + 1) % FIFO_CAP; }
+    return i;
+}
+
+/* ================= 信道（双向 FIFO + 损伤） ================= */
+typedef struct {
+    fifo_t a2b, b2a;   /* 单声道基带 */
+    double snr_db;     /* AWGN 目标 SNR；>=100 视为无噪 */
+    int blackout;      /* 1 = 两方向均丢弃（模拟完全断链） */
+    int block_a2b;     /* 1 = 仅阻断 A->B */
+    int block_b2a;     /* 1 = 仅阻断 B->A */
+    uint32_t rng;
+} channel_t;
+
+static float gauss(channel_t *ch)
+{
+    ch->rng = ch->rng * 1664525u + 1013904223u; float u1 = ((ch->rng >> 8) & 0xFFFFFF) / (float)0x1000000;
+    ch->rng = ch->rng * 1664525u + 1013904223u; float u2 = ((ch->rng >> 8) & 0xFFFFFF) / (float)0x1000000;
+    if (u1 < 1e-7f) u1 = 1e-7f;
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
+}
+static void impair(channel_t *ch, float *mono, int n)
+{
+    if (ch->snr_db >= 100.0) return;
+    double p = 0; for (int i = 0; i < n; i++) p += (double)mono[i] * mono[i];
+    p /= (n > 0 ? n : 1);
+    if (p < 1e-12) return;
+    double npow = p / pow(10.0, ch->snr_db / 10.0);
+    float nstd = (float)sqrt(npow);
+    for (int i = 0; i < n; i++) mono[i] += nstd * gauss(ch);
+}
+
+/* ================= 端点 ================= */
+typedef struct { channel_t *ch; int is_a; } endpoint_t;
+
+static uint32_t cb_time(void *ud) { (void)ud; return g_now_ms; }
+
+static int cb_write(const float *s, int n, int ch_count, void *ud)
+{
+    (void)ch_count;
+    endpoint_t *ep = (endpoint_t *)ud; channel_t *ch = ep->ch;
+    if (n <= 0) return 0;
+    static float mono[65536];
+    if (n > 65536) n = 65536;
+    atcp_diff_decode_interleaved(s, n, mono);   /* 交错立体声 -> 单声道基带 */
+    int blocked = ch->blackout || (ep->is_a ? ch->block_a2b : ch->block_b2a);
+    if (blocked) return n;   /* 阻断：假装已发送但丢弃（模拟信道中断） */
+    int *bud = ep->is_a ? &g_bud_a2b : &g_bud_b2a;
+    int allow = n; if (allow > *bud) allow = *bud; if (allow < 0) allow = 0;
+    if (allow > 0) {
+        impair(ch, mono, allow);
+        fifo_push(ep->is_a ? &ch->a2b : &ch->b2a, mono, allow);
+        *bud -= allow;
+    }
+    return allow;   /* 部分写入：实例保留剩余下 tick 继续（背压） */
+}
+
+static int cb_read(float *s, int n, int ch_count, void *ud)
+{
+    (void)ch_count;
+    endpoint_t *ep = (endpoint_t *)ud; channel_t *ch = ep->ch;
+    fifo_t *f = ep->is_a ? &ch->b2a : &ch->a2b;
+    return fifo_pop(f, s, n);
+}
+
+/* ================= 测试基础设施 ================= */
+
+static atcp_config_t fast_cfg(void)
+{
+    atcp_config_t cfg = atcp_config_default();
+    /* 加速重连相关时序，便于测试（不改变协议逻辑） */
+    cfg.heartbeatcp_interval_ms = 500;
+    cfg.heartbeatcp_timeout_ms  = 2000;
+    cfg.reconnect_backoff_ms    = 300;
+    cfg.reconnect_max_attempts  = 30;
+    return cfg;
+}
+
+/* 推进一个 tick：重置本 tick 的信道预算 + 时间 + 依次驱动两实例 */
+static void tick_both(atcp_instance_t *a, atcp_instance_t *b)
+{
+    g_bud_a2b = TICK_BUDGET; g_bud_b2a = TICK_BUDGET;
+    g_now_ms += STEP_MS;
+    atcp_tick(a);
+    atcp_tick(b);
+}
+
+static void run(atcp_instance_t *a, atcp_instance_t *b, int ticks)
+{
+    for (int i = 0; i < ticks; i++) {
+        tick_both(a, b);
+    }
+}
+
+/* 运行直到双方 CONNECTED 或超时，返回所用 tick 数（-1=超时） */
+static int wait_connected(atcp_instance_t *a, atcp_instance_t *b, int max_ticks)
+{
+    for (int i = 0; i < max_ticks; i++) {
+        tick_both(a, b);
+        if (atcp_get_state(a) == ATCP_STATE_CONNECTED &&
+            atcp_get_state(b) == ATCP_STATE_CONNECTED)
+            return i + 1;
+    }
+    return -1;
+}
+
+/* 发送端发一段数据，运行若干 tick，检查接收端能收到相同内容 */
+static int deliver_ok(atcp_instance_t *tx, atcp_instance_t *rx, const char *msg, int ticks)
+{
+    atcp_send(tx, (const uint8_t *)msg, strlen(msg) + 1);
+    uint8_t buf[512]; size_t got = 0;
+    for (int i = 0; i < ticks; i++) {
+        tick_both(tx, rx);
+        if (atcp_recv(rx, buf, sizeof(buf), &got) == ATCP_OK && got > 0) {
+            if (strcmp((const char *)buf, msg) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *st(atcp_state_t s)
+{
+    switch (s) {
+    case ATCP_STATE_IDLE: return "IDLE";
+    case ATCP_STATE_CONNECTING: return "CONNECTING";
+    case ATCP_STATE_CONNECTED: return "CONNECTED";
+    case ATCP_STATE_DISCONNECTING: return "DISCONNECTING";
+    case ATCP_STATE_DISCONNECTED: return "DISCONNECTED";
+    case ATCP_STATE_RECONNECTING: return "RECONNECTING";
+    default: return "?";
+    }
+}
+
+typedef struct {
+    channel_t ch;
+    endpoint_t epA, epB;
+    atcp_platform_t pa, pb;
+    atcp_instance_t *a, *b;
+} pair_t;
+
+static void pair_make(pair_t *P, double snr_db)
+{
+    memset(P, 0, sizeof(*P));
+    fifo_init(&P->ch.a2b); fifo_init(&P->ch.b2a);
+    P->ch.snr_db = snr_db; P->ch.blackout = 0; P->ch.rng = 0x12345678u;
+    P->epA.ch = &P->ch; P->epA.is_a = 1;
+    P->epB.ch = &P->ch; P->epB.is_a = 0;
+
+    atcp_config_t cfg = fast_cfg();
+    memset(&P->pa, 0, sizeof(P->pa));
+    P->pa.audio_write = cb_write; P->pa.audio_read = cb_read; P->pa.get_time_ms = cb_time; P->pa.user_data = &P->epA;
+    memset(&P->pb, 0, sizeof(P->pb));
+    P->pb.audio_write = cb_write; P->pb.audio_read = cb_read; P->pb.get_time_ms = cb_time; P->pb.user_data = &P->epB;
+
+    P->a = atcp_create(&cfg, &P->pa);
+    P->b = atcp_create(&cfg, &P->pb);
+    atcp_connect(P->a);
+    atcp_accept(P->b);
+}
+
+static void pair_free(pair_t *P)
+{
+    atcp_destroy(P->a); atcp_destroy(P->b);
+    fifo_free(&P->ch.a2b); fifo_free(&P->ch.b2a);
+}
+
+/* ================= 场景 ================= */
+
+static void scenario_clean(void)
+{
+    printf("\n=== 场景1: 干净连接 + 双向数据 ===\n");
+    pair_t P; pair_make(&P, 200.0);
+    int t = wait_connected(P.a, P.b, 3000);
+    printf("  连接用时 %d ticks，A=%s B=%s\n", t, st(atcp_get_state(P.a)), st(atcp_get_state(P.b)));
+    CHECK(t >= 0, "双方应建立连接");
+    if (t >= 0) {
+        CHECK(deliver_ok(P.a, P.b, "PING from A->B 1234567890", 400), "下行数据 A->B 交付");
+        CHECK(deliver_ok(P.b, P.a, "PONG from B->A abcdefghij", 400), "上行数据 B->A 交付");
+    }
+    pair_free(&P);
+}
+
+static void scenario_blackout(void)
+{
+    printf("\n=== 场景2: 链路中断后自动重连恢复 ===\n");
+    pair_t P; pair_make(&P, 200.0);
+    int t = wait_connected(P.a, P.b, 3000);
+    CHECK(t >= 0, "初次连接");
+    if (t < 0) { pair_free(&P); return; }
+
+    /* 断链 4s（> 心跳超时 2s），迫使双方检测到掉线 */
+    P.ch.blackout = 1;
+    run(P.a, P.b, 400);
+    fifo_clear(&P.ch.a2b); fifo_clear(&P.ch.b2a);
+    printf("  断链后: A=%s B=%s (重连计数 A=%u B=%u)\n",
+           st(atcp_get_state(P.a)), st(atcp_get_state(P.b)),
+           atcp_get_stats(P.a).reconnect_count, atcp_get_stats(P.b).reconnect_count);
+
+    /* 恢复信道，给足时间重连 */
+    P.ch.blackout = 0;
+    int recovered = -1;
+    for (int i = 0; i < 6000; i++) {
+        tick_both(P.a, P.b);
+        if (atcp_get_state(P.a) == ATCP_STATE_CONNECTED && atcp_get_state(P.b) == ATCP_STATE_CONNECTED) { recovered = i + 1; break; }
+    }
+    printf("  恢复用时 %d ticks，A=%s B=%s\n", recovered, st(atcp_get_state(P.a)), st(atcp_get_state(P.b)));
+    CHECK(recovered >= 0, "断链后应自动重连回到 CONNECTED");
+    if (recovered >= 0)
+        CHECK(deliver_ok(P.a, P.b, "AFTER-RECONNECT payload OK", 600), "重连后数据可继续交付");
+    pair_free(&P);
+}
+
+static void scenario_awgn(void)
+{
+    printf("\n=== 场景3: AWGN 不同 SNR ===\n");
+    double snrs[] = { 30.0, 24.0, 18.0, 14.0 };
+    for (int k = 0; k < 4; k++) {
+        pair_t P; pair_make(&P, snrs[k]);
+        int t = wait_connected(P.a, P.b, 4000);
+        int delivered = 0;
+        if (t >= 0) delivered = deliver_ok(P.a, P.b, "AWGN test payload 0123456789", 800);
+        printf("  SNR=%.0fdB: 连接=%s 交付=%s (A.snr=%.1f)\n",
+               snrs[k], t >= 0 ? "OK" : "FAIL", delivered ? "OK" : "FAIL", atcp_get_stats(P.a).snr_db);
+        char m[64];
+        snprintf(m, sizeof(m), "SNR=%.0fdB 应连接并交付", snrs[k]);
+        if (snrs[k] >= 18.0) CHECK(t >= 0 && delivered, m);
+        pair_free(&P);
+    }
+}
+
+static void scenario_blackout_asym(void)
+{
+    printf("\n=== 场景2b: 单向中断(仅 A->B)后恢复 ===\n");
+    pair_t P; pair_make(&P, 200.0);
+    int t = wait_connected(P.a, P.b, 3000);
+    CHECK(t >= 0, "初次连接");
+    if (t < 0) { pair_free(&P); return; }
+    /* 仅阻断 A->B：B 收不到 A 的帧 → B 先心跳超时；A 仍在收 B 的帧 */
+    P.ch.block_a2b = 1;
+    run(P.a, P.b, 500);
+    printf("  单向断链后: A=%s B=%s\n", st(atcp_get_state(P.a)), st(atcp_get_state(P.b)));
+    P.ch.block_a2b = 0;
+    fifo_clear(&P.ch.a2b); fifo_clear(&P.ch.b2a);
+    int rec = -1;
+    for (int i = 0; i < 8000; i++) {
+        tick_both(P.a, P.b);
+        if (atcp_get_state(P.a) == ATCP_STATE_CONNECTED && atcp_get_state(P.b) == ATCP_STATE_CONNECTED) { rec = i + 1; break; }
+    }
+    printf("  恢复用时 %d ticks，A=%s B=%s\n", rec, st(atcp_get_state(P.a)), st(atcp_get_state(P.b)));
+    CHECK(rec >= 0, "单向断链后应自动重连回到 CONNECTED");
+    if (rec >= 0) CHECK(deliver_ok(P.a, P.b, "asym-recover-ok", 600), "单向断链恢复后可交付");
+    pair_free(&P);
+}
+
+static void scenario_stress(double snr, const char *label)
+{
+    printf("\n=== 场景4: 持续压力(双向连续发送) [%s SNR=%.0f] ===\n", label, snr);
+    pair_t P; pair_make(&P, snr);
+    int t = wait_connected(P.a, P.b, 4000);
+    CHECK(t >= 0, "压力测试初始连接");
+    if (t < 0) { pair_free(&P); return; }
+
+    int a_deliv = 0, b_deliv = 0, drops = 0;
+    int prevA = 1, prevB = 1;
+    uint8_t buf[512]; size_t got;
+    int seq = 0;
+    for (int i = 0; i < 8000; i++) {   /* ~80s 虚拟时长 */
+        if (i % 2 == 0) {   /* 贴近链路可持续吞吐的节奏(约每帧时长发一条)，模拟真实应用而非病态最大速率灌帧 */
+            char m[48];
+            snprintf(m, sizeof(m), "S-%d", seq);
+            atcp_send(P.a, (const uint8_t *)m, strlen(m) + 1);
+            atcp_send(P.b, (const uint8_t *)m, strlen(m) + 1);
+            seq++;
+        }
+        tick_both(P.a, P.b);
+        while (atcp_recv(P.b, buf, sizeof(buf), &got) == ATCP_OK && got > 0) b_deliv++;
+        while (atcp_recv(P.a, buf, sizeof(buf), &got) == ATCP_OK && got > 0) a_deliv++;
+        int ca = atcp_get_state(P.a) == ATCP_STATE_CONNECTED;
+        int cb = atcp_get_state(P.b) == ATCP_STATE_CONNECTED;
+        if ((prevA && !ca) || (prevB && !cb)) {
+            drops++;
+            printf("  [t=%d] 掉线! A=%s B=%s snrA=%.1f retxA=%u\n", i,
+                   st(atcp_get_state(P.a)), st(atcp_get_state(P.b)),
+                   atcp_get_stats(P.a).snr_db, atcp_get_stats(P.a).retransmit_count);
+        }
+        prevA = ca; prevB = cb;
+    }
+    printf("  [result] endA=%s endB=%s  Brx=%d Arx=%d  drops=%d reconn A=%u B=%u\n",
+           st(atcp_get_state(P.a)), st(atcp_get_state(P.b)), b_deliv, a_deliv, drops,
+           atcp_get_stats(P.a).reconnect_count, atcp_get_stats(P.b).reconnect_count);
+    CHECK(b_deliv >= 20 && a_deliv >= 20, "压力下双向持续交付且链路存活(各>=20)");
+    CHECK(atcp_get_state(P.a) == ATCP_STATE_CONNECTED && atcp_get_state(P.b) == ATCP_STATE_CONNECTED,
+          "压力结束后链路应处于 CONNECTED");
+    pair_free(&P);
+}
+
+int main(void)
+{
+    printf("################ ATCP 链路鲁棒性测试 ################\n");
+    scenario_clean();
+    scenario_blackout();
+    scenario_blackout_asym();
+    scenario_awgn();
+    scenario_stress(200.0, "clean");
+    scenario_stress(26.0, "awgn26");
+    printf("\n################ %d passed, %d failed ################\n", g_pass, g_fail);
+    return g_fail > 0 ? 1 : 0;
+}
