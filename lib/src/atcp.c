@@ -407,10 +407,15 @@ static void inst_process_received_frame(atcp_instance_t *inst,
     case ATCP_FRAME_DATA: {
         atcp_heartbeatcp_rx_update(&inst->heartbeat, now);
         atcp_heartbeatcp_set_active(&inst->heartbeat, 1);
+        uint16_t exp_before_ack = inst->arq_receiver.expected_seq;
         atcp_arq_receiver_process(&inst->arq_receiver, data, data_len, header->seq, header->flags);
 
-        /* 延迟ACK：累计到阈值或遇LAST_BLOCK才发送，减少ACK帧开销 */
-        if (atcp_arq_receiver_should_ack(&inst->arq_receiver, ACK_DELAY_THRESHOLD)) {
+        /* 延迟ACK：累计到阈值或遇LAST_BLOCK才发送，减少ACK帧开销。
+         * 附加：收到“已交付过的重复帧”(seq 早于本次期望) 时立即回一个 ACK：
+         * 告知发送端接收端真实进度，便其停止对已交付块的无休止重传
+         * (修复 ACK 丢失后 base_seq 卡死、重传死循环)。仅针对真重复，避免ACK洪水。 */
+        int is_dup_ack = ((int16_t)(header->seq - exp_before_ack) < 0);
+        if (atcp_arq_receiver_should_ack(&inst->arq_receiver, ACK_DELAY_THRESHOLD) || is_dup_ack) {
             uint16_t ack_base = 0;
             uint8_t bitmap = atcp_arq_receiver_generate_bitmap(&inst->arq_receiver, &ack_base);
             atcp_ack_data_t ack_data;
