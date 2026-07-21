@@ -39,9 +39,11 @@ public sealed class MetricsViewModel : ObservableObject
     public string UpperAppText => $"发 {_up.AppSent} / 收 {_up.AppReceived}";
     public double UpperSignalPercent => DbfsToPercent(Dbfs(_up.RxRms));
     public string UpperSignalText => $"{Dbfs(_up.RxRms):F1} dBFS (RMS {_up.RxRms:F3})";
-    public string UpperBerText => $"{_up.Stats.Ber:E2} (库估计)";
+    public string UpperBerText => _up.PrbsMode && _up.Prbs.BitsChecked > 0
+        ? $"{_up.Prbs.DeliveredBer:E2} (PRBS 接收 L→U)"
+        : $"{_up.Stats.Ber:E2} (库估计)";
     public string UpperPrbsText => _up.PrbsMode
-        ? $"下行已发送 {_up.Prbs.FramesSent} 帧（下行 BER 见下位机面板）"
+        ? $"发送 {_up.Prbs.FramesSent} / 收帧 {_up.Prbs.FramesReceived} 缺口 {_up.Prbs.SeqGaps} 误比特 {_up.Prbs.BitErrors}/{_up.Prbs.BitsChecked}"
         : "（文本模式）";
 
     /* ===================== 下位机 ===================== */
@@ -58,11 +60,11 @@ public sealed class MetricsViewModel : ObservableObject
     public string LowerAppText => $"发 {_low.AppSent} / 收 {_low.AppReceived}";
     public double LowerSignalPercent => DbfsToPercent(Dbfs(_low.RxRms));
     public string LowerSignalText => $"{Dbfs(_low.RxRms):F1} dBFS (RMS {_low.RxRms:F3})";
-    public string LowerBerText => _low.PrbsMode
-        ? $"{_low.Prbs.DeliveredBer:E2} (PRBS 下行)"
+    public string LowerBerText => _low.PrbsMode && _low.Prbs.BitsChecked > 0
+        ? $"{_low.Prbs.DeliveredBer:E2} (PRBS 接收 U→L)"
         : $"{_low.Stats.Ber:E2} (库估计)";
     public string LowerPrbsText => _low.PrbsMode
-        ? $"收帧 {_low.Prbs.FramesReceived} 缺口 {_low.Prbs.SeqGaps} 误比特 {_low.Prbs.BitErrors}/{_low.Prbs.BitsChecked}"
+        ? $"发送 {_low.Prbs.FramesSent} / 收帧 {_low.Prbs.FramesReceived} 缺口 {_low.Prbs.SeqGaps} 误比特 {_low.Prbs.BitErrors}/{_low.Prbs.BitsChecked}"
         : "（文本模式）";
 
     /* ===================== 中间件 / 信道 ===================== */

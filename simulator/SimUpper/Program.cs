@@ -5,9 +5,10 @@
  * 通过 TCP 中间件与下位机通信，替代真实声卡 I/O。
  *
  * 用法：
- *   SimUpper [host] [--prbs]
- *     host    中间件地址（默认 127.0.0.1）
- *     --prbs  启用 PRBS 性能测试模式（默认文本回显模式）
+ *   SimUpper [host] [--prbs | --stress]
+ *     host      中间件地址（默认 127.0.0.1）
+ *     --prbs    启用 PRBS 性能测试模式（单向下行）
+ *     --stress  启用双向压力测试模式（上下位机同时发送 PRBS，双向各自统计 BER）
  *
  *   1. 先启动 SimMiddleware
  *   2. 启动 SimUpper 和 SimLower（顺序无关）
@@ -26,20 +27,23 @@ Console.WriteLine("╚═══════════════════�
 Console.WriteLine();
 
 string host = "127.0.0.1";
-bool prbs = false;
+bool prbs = false, stress = false;
 string? telemetryPath = null;
 foreach (var a in args)
 {
     if (a == "--prbs") prbs = true;
+    else if (a == "--stress") stress = true;
     else if (a.StartsWith("--telemetry=")) telemetryPath = a.Substring("--telemetry=".Length);
     else if (!a.StartsWith("--")) host = a;
 }
 
-Console.WriteLine($"[Upper] 中间件地址: {host}，模式: {(prbs ? "PRBS 性能测试" : "文本回显")}");
+RoleMode mode = stress ? RoleMode.Stress : (prbs ? RoleMode.Prbs : RoleMode.Text);
+string modeName = stress ? "压力测试(双向)" : (prbs ? "PRBS 性能测试" : "文本回显");
+Console.WriteLine($"[Upper] 中间件地址: {host}，模式: {modeName}");
 
 var config = AtcpConfig.Default();
 var lib = new AtcpLib("atcp");
-using var engine = new UpperEngine(lib, config, prbs ? RoleMode.Prbs : RoleMode.Text, host);
+using var engine = new UpperEngine(lib, config, mode, host);
 engine.Logger = Console.WriteLine;
 
 try
@@ -76,7 +80,8 @@ while (running)
         if (s.PrbsMode)
         {
             var p = s.Prbs;
-            Console.WriteLine($"[Upper] PRBS(下行发送): 已发送={p.FramesSent} 帧（下行 BER 见下位机）");
+            Console.WriteLine($"[Upper] PRBS: 发送={p.FramesSent} 收帧={p.FramesReceived} 缺口={p.SeqGaps} " +
+                              $"误比特={p.BitErrors}/{p.BitsChecked} 交付BER={p.DeliveredBer:E2}");
         }
         lastStats = DateTime.UtcNow;
     }

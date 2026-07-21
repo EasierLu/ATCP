@@ -89,6 +89,8 @@ public static class SelfTest
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
         };
         psi.ArgumentList.Add("127.0.0.1");
         psi.ArgumentList.Add("--prbs");

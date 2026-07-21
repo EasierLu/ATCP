@@ -42,6 +42,9 @@ public partial class MainWindow : Window
         UlWavePlot.Title = "波形"; UlWavePlot.YMin = -1.0; UlWavePlot.YMax = 1.0;
         DlSpectrumPlot.Title = "幅度谱"; DlSpectrumPlot.Unit = "dB";
 
+        UlWaterfall.Title = "上行 L→U (9003)";
+        DlWaterfall.Title = "下行 U→L (9001)";
+
         SweepPlot.Title = "Goodput"; SweepPlot.Unit = "k"; SweepPlot.YMin = 0;
     }
 
@@ -61,6 +64,10 @@ public partial class MainWindow : Window
         DlWavePlot.SetSeries(new PlotSeries { Data = TakeLast(dl, 1024), Stroke = ClrBlue, Thickness = 1.0 });
         UlWavePlot.SetSeries(new PlotSeries { Data = TakeLast(ul, 1024), Stroke = ClrCyan, Thickness = 1.0 });
         DlSpectrumPlot.SetSeries(new PlotSeries { Data = Spectrum(dl), Stroke = ClrBlue, Thickness = 1.0 });
+
+        // 实时频谱瓀布图（常驻，左上行/右下行）
+        UlWaterfall.PushSpectrum(Spectrum(ul));
+        DlWaterfall.PushSpectrum(Spectrum(dl));
 
         // 扫描曲线
         if (_vm.SweepResults.Count > 0)

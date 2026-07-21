@@ -16,8 +16,8 @@ using System.Threading;
 
 namespace SimCommon;
 
-/// <summary>引擎工作模式。</summary>
-public enum RoleMode { Text = 0, Prbs = 1 }
+/// <summary>引擎工作模式。Stress = 双向压力测试（上下位机同时发送确定性 PRBS 并各自校验 BER）。</summary>
+public enum RoleMode { Text = 0, Prbs = 1, Stress = 2 }
 
 /// <summary>角色（上/下位机）遥测快照。</summary>
 public readonly record struct RoleSnapshot(
@@ -60,6 +60,13 @@ public abstract class RoleEngine : IDisposable
     private long _lastGpBytes;
     private DateTime _lastGpTime = DateTime.UtcNow;
     private double _goodputBps;
+
+    // PRBS / 压力测试收发状态（Stress 模式下上下位机双向同时收发）
+    private byte[]? _prbsPending;
+    private readonly byte[] _prbsRecvBuf = new byte[4096];
+
+    /// <summary>是否按 PRBS 逻辑收发/统计（PRBS 单向 或 Stress 双向）。</summary>
+    protected bool IsPrbsLike => Mode == RoleMode.Prbs || Mode == RoleMode.Stress;
 
     public abstract char Role { get; }
     protected abstract string ConnectVerb { get; }
@@ -160,6 +167,25 @@ public abstract class RoleEngine : IDisposable
     protected void CountReceivedApp() => Interlocked.Increment(ref _appReceived);
     protected void CountSentApp() => Interlocked.Increment(ref _appSent);
 
+    /// <summary>PRBS/压力测试：发送一帧确定性载荷（ErrBusy 时保留待发以保证 seq 连续）。</summary>
+    protected void PrbsSend(IntPtr inst)
+    {
+        _prbsPending ??= _prbs.BuildFrame();
+        int rc = _lib.Send(inst, _prbsPending, (nuint)_prbsPending.Length);
+        if ((AtcpStatus)rc == AtcpStatus.Ok) { CountSentApp(); _prbsPending = null; }
+    }
+
+    /// <summary>PRBS/压力测试：接收并逐比特校验（统计交付 BER / 丢帧）。</summary>
+    protected void PrbsRecvCheck(IntPtr inst)
+    {
+        int r = Recv(_prbsRecvBuf, out int received);
+        if ((AtcpStatus)r == AtcpStatus.Ok && received > 0)
+        {
+            CountReceivedApp();
+            _prbs.Feed(_prbsRecvBuf, received);
+        }
+    }
+
     /// <summary>获取遥测快照（GUI 线程调用）。</summary>
     public RoleSnapshot GetSnapshot()
     {
@@ -181,7 +207,7 @@ public abstract class RoleEngine : IDisposable
         return new RoleSnapshot(Role, state, lq, stats,
             Interlocked.Read(ref _appSent), Interlocked.Read(ref _appReceived),
             ts.TxRms, ts.RxRms, _goodputBps,
-            Mode == RoleMode.Prbs, _prbs.Snapshot());
+            IsPrbsLike, _prbs.Snapshot());
     }
 
     public void Stop()
@@ -214,7 +240,6 @@ public sealed class UpperEngine : RoleEngine
 
     private DateTime _lastSend = DateTime.MinValue;
     private int _textSeq;
-    private byte[]? _pending;
     private readonly byte[] _recvBuf = new byte[4096];
 
     public UpperEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, string host = "127.0.0.1",
@@ -225,41 +250,38 @@ public sealed class UpperEngine : RoleEngine
 
     protected override void OnConnectedTick(IntPtr inst)
     {
-        // --- 发送 ---
-        if (Mode == RoleMode.Prbs)
+        // PRBS(单向下行) 与 Stress(双向) 上位机行为一致：持续发送 + 校验接收。
+        if (IsPrbsLike)
         {
-            _pending ??= _prbs.BuildFrame();
-            int rc = _lib.Send(inst, _pending, (nuint)_pending.Length);
-            if ((AtcpStatus)rc == AtcpStatus.Ok) { CountSentApp(); _pending = null; }
-            // ErrBusy: 保留 _pending 下次重试（保证 seq 连续）
+            PrbsSend(inst);
+            PrbsRecvCheck(inst);
+            return;
         }
-        else
+
+        // --- 文本模式：发送 ---
+        if ((DateTime.UtcNow - _lastSend).TotalMilliseconds >= 10)
         {
-            if ((DateTime.UtcNow - _lastSend).TotalMilliseconds >= 10)
+            string msg = $"[Upper→Lower #{_textSeq}] Hello MCU! {DateTime.Now:HH:mm:ss.fff}";
+            byte[] data = Encoding.UTF8.GetBytes(msg);
+            int rc = _lib.Send(inst, data, (nuint)data.Length);
+            if ((AtcpStatus)rc == AtcpStatus.Ok)
             {
-                string msg = $"[Upper→Lower #{_textSeq}] Hello MCU! {DateTime.Now:HH:mm:ss.fff}";
-                byte[] data = Encoding.UTF8.GetBytes(msg);
-                int rc = _lib.Send(inst, data, (nuint)data.Length);
-                if ((AtcpStatus)rc == AtcpStatus.Ok)
-                {
-                    _textSeq++; CountSentApp();
-                    _lastSend = DateTime.UtcNow;
-                    Log($"[U] 发送 #{_textSeq}: {msg}");
-                }
-                else if ((AtcpStatus)rc != AtcpStatus.ErrBusy)
-                {
-                    _lastSend = DateTime.UtcNow;
-                }
+                _textSeq++; CountSentApp();
+                _lastSend = DateTime.UtcNow;
+                Log($"[U] 发送 #{_textSeq}: {msg}");
+            }
+            else if ((AtcpStatus)rc != AtcpStatus.ErrBusy)
+            {
+                _lastSend = DateTime.UtcNow;
             }
         }
 
-        // --- 接收 ---
+        // --- 文本模式：接收 ---
         int r = Recv(_recvBuf, out int received);
         if ((AtcpStatus)r == AtcpStatus.Ok && received > 0)
         {
             CountReceivedApp();
-            if (Mode == RoleMode.Prbs) _prbs.Feed(_recvBuf, received);
-            else Log($"[U] 收到: {Encoding.UTF8.GetString(_recvBuf, 0, received)}");
+            Log($"[U] 收到: {Encoding.UTF8.GetString(_recvBuf, 0, received)}");
         }
     }
 }
@@ -280,26 +302,33 @@ public sealed class LowerEngine : RoleEngine
 
     protected override void OnConnectedTick(IntPtr inst)
     {
-        // --- 接收 ---
+        // 双向压力：下位机也持续发送 PRBS（上行 QPSK），并校验下行接收 → 两个方向各自统计 BER。
+        if (Mode == RoleMode.Stress)
+        {
+            PrbsSend(inst);
+            PrbsRecvCheck(inst);
+            return;
+        }
+
+        // 单向下行测试：仅校验下行 PRBS（不回显）。
+        // 保持上行 9003 仅承载 ACK（轻载），使下行 ARQ 窗口持续推进，
+        // 同时洁净地隔离出下行信道性能（供 SNR 扫描测量）。
+        if (Mode == RoleMode.Prbs)
+        {
+            PrbsRecvCheck(inst);
+            return;
+        }
+
+        // --- 文本回显 ---
         int r = Recv(_recvBuf, out int received);
         if ((AtcpStatus)r == AtcpStatus.Ok && received > 0)
         {
             CountReceivedApp();
-            if (Mode == RoleMode.Prbs)
-            {
-                // 单向下行测试：仅校验下行 PRBS（不回显）。
-                // 保持上行 9003 仅承载 ACK（轻载），使下行 ARQ 窗口持续推进，
-                // 同时洁净地隔离出下行信道性能（供 SNR 扫描测量）。
-                _prbs.Feed(_recvBuf, received);
-            }
-            else
-            {
-                string recvMsg = Encoding.UTF8.GetString(_recvBuf, 0, received);
-                Log($"[L] 收到: {recvMsg}");
-                byte[] echo = Encoding.UTF8.GetBytes($"[Echo] {recvMsg}");
-                int rc = _lib.Send(inst, echo, (nuint)echo.Length);
-                if ((AtcpStatus)rc == AtcpStatus.Ok) CountSentApp();
-            }
+            string recvMsg = Encoding.UTF8.GetString(_recvBuf, 0, received);
+            Log($"[L] 收到: {recvMsg}");
+            byte[] echo = Encoding.UTF8.GetBytes($"[Echo] {recvMsg}");
+            int rc = _lib.Send(inst, echo, (nuint)echo.Length);
+            if ((AtcpStatus)rc == AtcpStatus.Ok) CountSentApp();
         }
     }
 }

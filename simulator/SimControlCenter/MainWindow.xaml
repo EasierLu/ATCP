@@ -47,6 +47,7 @@
                 <Button Content="■ 停止" Command="{Binding StopCommand}" Background="#C0392B"/>
                 <Separator Margin="10,0" Width="1" Background="#3A3F47"/>
                 <CheckBox Content="PRBS 性能模式" IsChecked="{Binding ModeIsPrbs}" IsEnabled="{Binding NotRunning}" VerticalAlignment="Center"/>
+                <CheckBox Content="压力测试(双向)" IsChecked="{Binding StressMode}" IsEnabled="{Binding NotRunning}" VerticalAlignment="Center" ToolTip="上下位机同时发送固定种子生成的确定性字节流，双向各自统计误码率"/>
                 <TextBlock Text="采样率" VerticalAlignment="Center" Margin="12,0,4,0"/>
                 <ComboBox ItemsSource="{Binding SampleRates}" SelectedItem="{Binding SelectedSampleRate}" IsEnabled="{Binding NotRunning}" Width="80" VerticalAlignment="Center"/>
                 <TextBlock Text="QAM" VerticalAlignment="Center" Margin="12,0,4,0"/>
@@ -64,6 +65,26 @@
                 <ListBox x:Name="LogList" ItemsSource="{Binding LogLines}" Background="#12141A" Foreground="#B8C0C8"
                          BorderThickness="0" FontFamily="Consolas" FontSize="11"
                          ScrollViewer.HorizontalScrollBarVisibility="Auto"/>
+            </DockPanel>
+        </Border>
+
+        <!-- ================= 实时频谱瓀布图（常驻，日志上方） ================= -->
+        <Border DockPanel.Dock="Bottom" Background="#12141A" Height="160">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="实时频谱瓀布图（频谱图：横轴=频率 DC→Nyquist，纵轴=时间上新下旧，颜色=幅度 dB）"
+                           Foreground="#8FC7FF" FontWeight="Bold" Margin="6,3"/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Margin="4,0,2,4" BorderBrush="#3A3F47" BorderThickness="1">
+                        <local:WaterfallPlot x:Name="UlWaterfall"/>
+                    </Border>
+                    <Border Grid.Column="1" Margin="2,0,4,4" BorderBrush="#3A3F47" BorderThickness="1">
+                        <local:WaterfallPlot x:Name="DlWaterfall"/>
+                    </Border>
+                </Grid>
             </DockPanel>
         </Border>
 
@@ -239,7 +260,7 @@
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
-                    <GroupBox Grid.Row="0" Header="SNR 扫描 (需先以 PRBS 模式启动)">
+                    <GroupBox Grid.Row="0" Header="SNR 扫描 (需先以 PRBS 或 压力测试 模式启动)">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="起始(dB)" VerticalAlignment="Center"/>
                             <TextBox Text="{Binding SweepStartDb}" Width="50" Margin="4,0"/>

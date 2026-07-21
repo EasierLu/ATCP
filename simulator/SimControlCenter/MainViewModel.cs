@@ -66,7 +66,7 @@ public sealed class MainViewModel : ObservableObject
         StartCommand = new RelayCommand(Start, () => !IsRunning);
         StopCommand = new RelayCommand(Stop, () => IsRunning);
         ApplyPresetCommand = new RelayCommand(ApplyPreset);
-        RunSweepCommand = new RelayCommand(RunSweep, () => IsRunning && ModeIsPrbs && !IsSweeping);
+        RunSweepCommand = new RelayCommand(RunSweep, () => IsRunning && (ModeIsPrbs || StressMode) && !IsSweeping);
         StopSweepCommand = new RelayCommand(() => _sweepCts?.Cancel(), () => IsSweeping);
         ExportCsvCommand = new RelayCommand(ExportCsv, () => SweepResults.Count > 0);
 
@@ -86,8 +86,13 @@ public sealed class MainViewModel : ObservableObject
 
     /* ===================== 配置选择 ===================== */
     private bool _modeIsPrbs;
-    public bool ModeIsPrbs { get => _modeIsPrbs; set { if (SetField(ref _modeIsPrbs, value)) { OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
-    public string ModeText => _modeIsPrbs ? "PRBS 性能测试" : "文本回显";
+    public bool ModeIsPrbs { get => _modeIsPrbs; set { if (SetField(ref _modeIsPrbs, value)) { if (value) StressMode = false; OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
+
+    // 双向压力测试模式（与 PRBS 单向互斥）：上下位机同时发送确定性 PRBS，双向各自统计 BER。
+    private bool _stressMode;
+    public bool StressMode { get => _stressMode; set { if (SetField(ref _stressMode, value)) { if (value) ModeIsPrbs = false; OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
+
+    public string ModeText => _stressMode ? "压力测试(双向)" : (_modeIsPrbs ? "PRBS 性能测试" : "文本回显");
 
     public int[] SampleRates { get; } = { 44100, 48000, 96000, 192000 };
     private int _selectedSampleRate = 44100;
@@ -144,7 +149,7 @@ public sealed class MainViewModel : ObservableObject
         {
             try
             {
-                var mode = ModeIsPrbs ? RoleMode.Prbs : RoleMode.Text;
+                var mode = StressMode ? RoleMode.Stress : (ModeIsPrbs ? RoleMode.Prbs : RoleMode.Text);
                 _channel.SampleRate = SelectedSampleRate;
 
                 TryDelete(_upperTelemPath);
@@ -198,9 +203,12 @@ public sealed class MainViewModel : ObservableObject
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
         };
         psi.ArgumentList.Add("127.0.0.1");
-        if (mode == RoleMode.Prbs) psi.ArgumentList.Add("--prbs");
+        if (mode == RoleMode.Stress) psi.ArgumentList.Add("--stress");
+        else if (mode == RoleMode.Prbs) psi.ArgumentList.Add("--prbs");
         psi.ArgumentList.Add($"--telemetry={telemPath}");
 
         var p = new System.Diagnostics.Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -247,7 +255,7 @@ public sealed class MainViewModel : ObservableObject
     /* ===================== SNR 扫描 ===================== */
     private void RunSweep()
     {
-        if (!IsRunning || !ModeIsPrbs || IsSweeping) return;
+        if (!IsRunning || !(ModeIsPrbs || StressMode) || IsSweeping) return;
         _sweepCts = new CancellationTokenSource();
         var ct = _sweepCts.Token;
         IsSweeping = true;
