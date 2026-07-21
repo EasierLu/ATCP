@@ -6,7 +6,7 @@
 #define ATCP_ARQ_RX_WINDOW 8      /* 接收端窗口(受 8 位 rx_bitmap 限制)；发送窗口不得超过它，否则超窗块会被接收端持续拒收→重传耗尽被丢弃→接收序列永久空洞→交付停滞 */
 #define ATCP_ARQ_MAX_BLOCK_SIZE 256
 #define ATCP_ARQ_MIN_WINDOW 2
-#define ATCP_ARQ_MAX_RETX_PER_BLOCK 5
+#define ATCP_ARQ_MAX_RETX_PER_BLOCK 32   /* 持久重传：避免短暂窗口塌缩期间过早丢块造成有序交付断流与双方失步；真死链由心跳超时->重连兜底 */
 
 /* 数据块 */
 typedef struct {
@@ -37,6 +37,7 @@ typedef struct {
     float rtt_ema;             /* RTT指数移动平均 */
     float rtt_dev;             /* RTT偏差 */
     int rtt_initialized;       /* RTT是否已初始化 */
+    uint32_t last_shrink_ms;   /* 上次AIMD减窗时刻: 每丢包事件(约1 RTT)仅减半一次 */
 } atcp_arq_sender_t;
 
 /* 接收端ARQ */

@@ -67,7 +67,7 @@ static void init_bit_tables(void)
 #define HS_RETX_MS                   250 /* CONNECTING 期间握手帧停等重传间隔(ms)，抗衰落/丢帧 */
 #define SUCCESS_UPGRADE_THRESHOLD   20  /* 连续成功N帧后尝试升阶 */
 #define SNR_EMA_ALPHA              0.2f /* SNR EMA 平滑系数 */
-#define ACK_DELAY_THRESHOLD          3  /* 延迟ACK：累计N帧或遇LAST_BLOCK才发送 */
+#define ACK_DELAY_THRESHOLD          2  /* 延迟ACK：累计N帧或遇LAST_BLOCK才发送；需 ≤ 最小窗口(2)以免小窗口死锁 */
 
 /* ================================================================
  * 内部实例结构
@@ -1103,17 +1103,15 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             }
             if (inst->audio_out_len > 0) break;
             { atcp_arq_block_t retx[ATCP_ARQ_MAX_WINDOW];
-              int n_retx = atcp_arq_sender_check_timeout(&inst->arq_sender, now, retx, ATCP_ARQ_MAX_WINDOW);
+              /* 每 tick 只取 1 个超时块重传: audio_out 为单帧缓冲, inst_encode_and_modulate
+               * 会覆盖它。若一次取多个并循环编码, 仅最后一个真正发出, 其余被标记已重发却
+               * 从未上线 -> 反复超时 -> 重传风暴 + 窗口塌缩至 2 无法恢复(实测)。 */
+              int n_retx = atcp_arq_sender_check_timeout(&inst->arq_sender, now, retx, 1);
               if (n_retx > 0) {
-                  /* check_timeout 已将返回的所有块标记为已重发(retx_count++/send_time)；
-                   * 必须实际发送全部，否则被标记但未发送的块会虚增 retx_count
-                   * → 未实际重传即提前触顶丢弃 → base_seq 卡死、交付空洞停滞。 */
-                  for (int r = 0; r < n_retx; r++) {
-                      uint8_t pl[300]; int pll=0;
-                      atcp_frame_build_payload(ATCP_FRAME_DATA, retx[r].seq, retx[r].data, (uint16_t)retx[r].data_len, 0, pl, 300, &pll);
-                      inst_encode_and_modulate(inst, pl, pll, ATCP_FALSE);
-                      inst->stats.retransmit_count++;
-                  }
+                  uint8_t pl[300]; int pll=0;
+                  atcp_frame_build_payload(ATCP_FRAME_DATA, retx[0].seq, retx[0].data, (uint16_t)retx[0].data_len, 0, pl, 300, &pll);
+                  inst_encode_and_modulate(inst, pl, pll, ATCP_FALSE);
+                  inst->stats.retransmit_count++;
                   continue;
               }
             }

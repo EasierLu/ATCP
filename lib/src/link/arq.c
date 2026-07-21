@@ -100,9 +100,13 @@ atcp_status_t atcp_arq_sender_process_ack(atcp_arq_sender_t *s, uint8_t bitmap, 
     if (!s)
         return ATCP_ERR_INVALID_PARAM;
 
-    /* 处理前向ACK */
+    /* 处理前向ACK
+     * 累积ACK可推进的上限是“在飞”块数(next-base), 而非当前拥塞窗口:
+     * AIMD 乘性减窗后 in-flight 可能 > window_size，若按 window_size 夹取会
+     * 错误拒绝合法的累积ACK -> base_seq 永久卡死 -> 窗口full死锁（实测吐吞杀手）。 */
+    int inflight = (s->next_seq - s->base_seq) & 0xFFFF;
     int gap = (ack_base_seq - s->base_seq) & 0xFFFF;
-    if (gap > 0 && gap <= s->window_size) {
+    if (gap > 0 && gap <= inflight) {
         while (s->base_seq != ack_base_seq) {
             int slot = s->base_seq % ATCP_ARQ_MAX_WINDOW;
             /* RTT 采样（Karn 算法：仅对未重传块采样，避免二义性） */
@@ -114,8 +118,8 @@ atcp_status_t atcp_arq_sender_process_ack(atcp_arq_sender_t *s, uint8_t bitmap, 
             s->send_time[slot] = 0;
             s->base_seq++;
         }
-    } else if (gap > s->window_size) {
-        return ATCP_OK; /* 过期或无效ACK */
+    } else if (gap > inflight) {
+        return ATCP_OK; /* 过期或未来(无效)ACK */
     }
 
     /* 收到有效ACK，重置miss计数 */
@@ -194,12 +198,18 @@ int atcp_arq_sender_check_timeout(atcp_arq_sender_t *s, uint32_t current_time_ms
         }
     }
 
-    /* AIMD: 乘性减窗口 —— 一次超时事件仅减半一次（无论本次有多少块超时） */
+    /* AIMD: 乘性减窗口 —— 每个丢包事件(约 1 RTT)仅减半一次。
+     * check_timeout 每 tick 都会调用, 若持续超时时每 tick 都减半, 窗口会
+     * 瞬间崩塌至最小值且无法随 ACK 恢复(实测吐吞 churn)。限制为每 ato 窗减一次。 */
     if (retx_count > 0) {
-        s->ssthresh = s->window_size / 2;
-        if (s->ssthresh < s->min_window_size)
-            s->ssthresh = s->min_window_size;
-        s->window_size = s->ssthresh;
+        if (s->last_shrink_ms == 0 ||
+            (uint32_t)(current_time_ms - s->last_shrink_ms) >= s->ack_timeout_ms) {
+            s->ssthresh = s->window_size / 2;
+            if (s->ssthresh < s->min_window_size)
+                s->ssthresh = s->min_window_size;
+            s->window_size = s->ssthresh;
+            s->last_shrink_ms = current_time_ms;
+        }
     }
 
     return retx_count;
