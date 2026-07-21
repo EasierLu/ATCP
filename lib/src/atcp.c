@@ -1069,7 +1069,9 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             int rec = inst->rx_recommended_order;
             if (rec < 4) rec = 4;
             if (desired > rec) {
-                /* 升阶需连续成功累积, 防抖 */
+                /* 升阶需连续成功累积防抖, 逐级上调(而非直接跳到 desired):
+                 * 逐级阻尼可避免因 SNR 估计偏乐观/物理层实现损而贸然跳至高阶造成
+                 * 解码失败->降阶振荡; 接收端自描述使每步升阶可靠。 */
                 if (inst->consecutive_success >= SUCCESS_UPGRADE_THRESHOLD) {
                     rec = qam_order_upgrade(rec);
                     if (rec > desired) rec = desired;
