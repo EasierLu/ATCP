@@ -64,6 +64,7 @@ static void init_bit_tables(void)
 #define CRC_FAIL_DEGRADE_THRESHOLD  5   /* 连续CRC失败N次后降级 */
 #define CRC_FAIL_RECONNECT_THRESHOLD 15 /* 连续CRC失败N次后重连 */
 #define CONNECT_TIMEOUT_MS          5000 /* CONNECTING 握手停滞超时(ms)，超时则退避重连，防止卡死 */
+#define HS_RETX_MS                   250 /* CONNECTING 期间握手帧停等重传间隔(ms)，抗衰落/丢帧 */
 #define SUCCESS_UPGRADE_THRESHOLD   20  /* 连续成功N帧后尝试升阶 */
 #define SNR_EMA_ALPHA              0.2f /* SNR EMA 平滑系数 */
 #define ACK_DELAY_THRESHOLD          3  /* 延迟ACK：累计N帧或遇LAST_BLOCK才发送 */
@@ -128,6 +129,12 @@ struct atcp_instance {
     atcp_bool_t auto_reconnect;
     atcp_bool_t was_initiator;   /* 初始角色(发起=TRUE/接受=FALSE)，重连时保持角色对称，避免双发起方无法收敛 */
     uint32_t connecting_since;   /* 进入 CONNECTING 的时间戳，用于握手超时重试(防卡死) */
+    /* 握手停等 ARQ（抗衰落/丢帧）：缓存上次发出的握手帧，用于超时重传与重复帧幂等应答 */
+    uint8_t hs_tx_buf[320];
+    int hs_tx_len;
+    uint32_t hs_tx_time;
+    int hs_tx_step;   /* 本端握手发送步进（写入帧 seq） */
+    int hs_rx_step;   /* 已处理的对端最高握手步进（去重用），初值 -1 */
 
     /* 自适应调制 */
     int current_qam_order;    /* 当前使用的QAM阶数 */
@@ -319,6 +326,25 @@ static void inst_reset_link_state(atcp_instance_t *inst)
     inst->consecutive_success = 0;
     inst->stats.consecutive_crc_fail = 0;
     inst->pending_rate_notify = 0;
+    inst->hs_tx_len = 0;
+    inst->hs_tx_step = 0;
+    inst->hs_rx_step = -1;
+}
+
+/* 发送握手帧：帧 seq 携带本端握手步进(供对端去重)，并缓存以便超时重传/重复帧幂等应答（停等ARQ，抗衰落丢帧） */
+static void inst_send_handshake(atcp_instance_t *inst, const uint8_t *hs_msg, int hs_len)
+{
+    uint8_t payload[320]; int payload_len = 0;
+    atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, (uint16_t)inst->hs_tx_step,
+                            hs_msg, (uint16_t)hs_len, 0, payload, (int)sizeof(payload), &payload_len);
+    if (payload_len > 0 && payload_len <= (int)sizeof(inst->hs_tx_buf)) {
+        memcpy(inst->hs_tx_buf, payload, (size_t)payload_len);
+        inst->hs_tx_len = payload_len;
+    }
+    if (inst->platform.get_time_ms)
+        inst->hs_tx_time = inst->platform.get_time_ms(inst->platform.user_data);
+    inst->hs_tx_step++;
+    inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
 }
 
 /* 发起重连握手（保持初始角色：原发起方重发 Phase1，原接受方回到 accept 等待） */
@@ -337,13 +363,7 @@ static void inst_start_reconnect(atcp_instance_t *inst)
         uint8_t hs_msg[256];
         int hs_len = 0;
         atcp_handshake_initiate(&inst->handshake, hs_msg, &hs_len);
-
-        uint8_t payload[300];
-        int payload_len = 0;
-        atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
-                                hs_msg, (uint16_t)hs_len, 0,
-                                payload, (int)sizeof(payload), &payload_len);
-        inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
+        inst_send_handshake(inst, hs_msg, hs_len);
     }
     /* 原接受方：握手保持 IDLE，等待对端 Phase1(QPSK)，不主动发送 */
 }
@@ -356,17 +376,21 @@ static void inst_process_received_frame(atcp_instance_t *inst,
 {
     switch (header->type) {
     case ATCP_FRAME_HANDSHAKE: {
+        /* 停等ARQ去重：seq(对端步进) <= 已处理 → 重复/过期帧，重发上次响应且不推进(幂等，抗衰落丢帧) */
+        if ((int)header->seq <= inst->hs_rx_step) {
+            if (inst->hs_tx_len > 0) {
+                inst_encode_and_modulate(inst, inst->hs_tx_buf, inst->hs_tx_len, ATCP_TRUE);
+                inst->hs_tx_time = now;
+            }
+            break;
+        }
+        inst->hs_rx_step = (int)header->seq;
         uint8_t resp[256];
         int resp_len = 0;
         atcp_status_t rc = atcp_handshake_process(&inst->handshake, data, data_len,
                                               resp, &resp_len);
         if (rc == ATCP_OK && resp_len > 0) {
-            uint8_t payload[300];
-            int payload_len = 0;
-            atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
-                                   resp, (uint16_t)resp_len, 0,
-                                   payload, (int)sizeof(payload), &payload_len);
-            inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
+            inst_send_handshake(inst, resp, resp_len);
         }
         if (atcp_handshake_get_state(&inst->handshake) == ATCP_HS_CONNECTED) {
             inst->state = ATCP_STATE_CONNECTED;
@@ -572,21 +596,14 @@ atcp_status_t atcp_connect(atcp_instance_t *inst)
     inst->is_initiator = ATCP_TRUE;
     inst->was_initiator = ATCP_TRUE;
     atcp_handshake_init(&inst->handshake, &inst->config);
+    inst->hs_tx_len = 0; inst->hs_tx_step = 0; inst->hs_rx_step = -1;
 
     uint8_t hs_msg[256];
     int hs_len = 0;
     atcp_status_t rc = atcp_handshake_initiate(&inst->handshake, hs_msg, &hs_len);
     if (rc != ATCP_OK) return rc;
 
-    uint8_t payload[300];
-    int payload_len = 0;
-    rc = atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0,
-                                hs_msg, (uint16_t)hs_len, 0,
-                                payload, (int)sizeof(payload), &payload_len);
-    if (rc != ATCP_OK) return rc;
-
-    rc = inst_encode_and_modulate(inst, payload, payload_len, ATCP_TRUE);
-    if (rc != ATCP_OK) return rc;
+    inst_send_handshake(inst, hs_msg, hs_len);
 
     inst->state = ATCP_STATE_CONNECTING;
     inst->reconnect_attempts = 0;
@@ -604,6 +621,7 @@ atcp_status_t atcp_accept(atcp_instance_t *inst)
     inst->is_initiator = ATCP_FALSE;
     inst->was_initiator = ATCP_FALSE;
     atcp_handshake_init(&inst->handshake, &inst->config);
+    inst->hs_tx_len = 0; inst->hs_tx_step = 0; inst->hs_rx_step = -1;
     inst->state = ATCP_STATE_CONNECTING;
     if (inst->platform.get_time_ms)
         inst->connecting_since = inst->platform.get_time_ms(inst->platform.user_data);
@@ -891,9 +909,7 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             p4d[13]=(uint8_t)(neg.rs_nsym);
             atcp_handshake_process(&inst->handshake, p4d, 14, p4_msg, &p4_len);
             if (p4_len > 0) {
-                uint8_t pl[300]; int pll = 0;
-                atcp_frame_build_payload(ATCP_FRAME_HANDSHAKE, 0, p4_msg, (uint16_t)p4_len, 0, pl, (int)sizeof(pl), &pll);
-                inst_encode_and_modulate(inst, pl, pll, ATCP_TRUE);
+                inst_send_handshake(inst, p4_msg, p4_len);
             }
             if (atcp_handshake_get_state(&inst->handshake) == ATCP_HS_PHASE4_RECEIVED) {
                 uint8_t dr[256]; int dl=0;
@@ -1005,6 +1021,13 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             }
             break;
         }
+    }
+
+    /* CONNECTING 握手停等重传：定期重发上次握手帧（抗衰落/丢帧，使握手在衰落间隙恢复推进） */
+    if (inst->state == ATCP_STATE_CONNECTING && inst->hs_tx_len > 0 && inst->audio_out_len == 0 &&
+        (uint32_t)(now - inst->hs_tx_time) >= HS_RETX_MS) {
+        inst_encode_and_modulate(inst, inst->hs_tx_buf, inst->hs_tx_len, ATCP_TRUE);
+        inst->hs_tx_time = now;
     }
 
     /* === 6. 音频输出 === */

@@ -72,6 +72,8 @@ typedef struct {
     float mp_hist_a2b[MP_HIST], mp_hist_b2a[MP_HIST];
     /* 幅度失真 */
     int dist_en; double gain_lin, clip;
+    /* 瑞利慢衰落（乘性包络），各方向独立时间 */
+    int fade_en; double doppler; double fade_t_a2b, fade_t_b2a;
 } channel_t;
 
 static float gauss(channel_t *ch)
@@ -100,10 +102,36 @@ static void apply_multipath(channel_t *ch, float *mono, int n, int is_a)
     memcpy(mono, ybuf, (size_t)n * sizeof(float));
 }
 
+static double fade_env(double t, double fd)
+{
+    /* Jakes 正弦和法，N=8 振荡器 → 瑞利包络，归一化到单位均值功率 */
+    const int N = 8;
+    double I = 0, Q = 0;
+    for (int nn = 0; nn < N; nn++) {
+        double theta = 6.28318530718 * (nn + 1) / (4 * N + 2);
+        double phi   = 6.28318530718 * ((nn * 37 + 11) % N) / N;
+        double w = 6.28318530718 * fd * cos(theta);
+        I += cos(w * t + phi);
+        Q += sin(w * t + phi);
+    }
+    return sqrt((I * I + Q * Q) / N);
+}
+
 static void impair(channel_t *ch, float *mono, int n, int is_a)
 {
-    apply_multipath(ch, mono, n, is_a);   /* 多径 */
-    if (ch->dist_en) {                     /* 幅度失真：增益 + tanh 软削波 */
+    apply_multipath(ch, mono, n, is_a);   /* 多径（线性时不变） */
+
+    /* 噪声底噪参考功率：取衰落前(未衰落)信号功率，使深衰落时有效 SNR 正确下降 */
+    double refp = 0; for (int i = 0; i < n; i++) refp += (double)mono[i] * mono[i];
+    refp /= (n > 0 ? n : 1);
+
+    if (ch->fade_en && ch->doppler > 0) {   /* 瑞利慢衰落（乘性包络） */
+        double *tp = is_a ? &ch->fade_t_a2b : &ch->fade_t_b2a;
+        double dt = 1.0 / 44100.0;
+        for (int i = 0; i < n; i++) mono[i] = (float)(mono[i] * fade_env(*tp + i * dt, ch->doppler));
+        *tp += n * dt;
+    }
+    if (ch->dist_en) {                      /* 幅度失真：增益 + tanh 软削波 */
         double c = ch->clip;
         for (int i = 0; i < n; i++) {
             float v = (float)(mono[i] * ch->gain_lin);
@@ -111,14 +139,10 @@ static void impair(channel_t *ch, float *mono, int n, int is_a)
             mono[i] = v;
         }
     }
-    if (ch->snr_db < 100.0) {              /* AWGN */
-        double p = 0; for (int i = 0; i < n; i++) p += (double)mono[i] * mono[i];
-        p /= (n > 0 ? n : 1);
-        if (p >= 1e-12) {
-            double npow = p / pow(10.0, ch->snr_db / 10.0);
-            float nstd = (float)sqrt(npow);
-            for (int i = 0; i < n; i++) mono[i] += nstd * gauss(ch);
-        }
+    if (ch->snr_db < 100.0 && refp >= 1e-12) {  /* AWGN：噪声底噪相对未衰落功率固定 */
+        double npow = refp / pow(10.0, ch->snr_db / 10.0);
+        float nstd = (float)sqrt(npow);
+        for (int i = 0; i < n; i++) mono[i] += nstd * gauss(ch);
     }
 }
 
@@ -377,6 +401,26 @@ static void scenario_distortion(void)
     pair_free(&P);
 }
 
+static void scenario_fading(void)
+{
+    /* 说明：瑞利衰落+多普勒属移动无线信道，超出 ATCP 的3.5mm音频线设计域（线缆无衰落/多普勒）。
+     * 本场景仅作极限压力的信息性记录（不作硬断言）：验证握手停等ARQ在间歇丢帧下的推进能力。 */
+    printf("\n=== 场景7(信息性): 多径 + 瑞利衰落 [超音频线设计域] ===\n");
+    int d[4] = {0, 4, 9, 17}; double g[4] = {1.0, 0.5, 0.32, 0.18};
+    double dopplers[] = { 2.0, 8.0 };
+    for (int c = 0; c < 2; c++) {
+        pair_t P; pair_make(&P, 22.0);
+        P.ch.mp_n = 4; for (int k = 0; k < 4; k++) { P.ch.mp_delay[k] = d[k]; P.ch.mp_gain[k] = g[k]; }
+        P.ch.fade_en = 1; P.ch.doppler = dopplers[c];
+        int t = wait_connected(P.a, P.b, 12000);
+        int deliv = (t >= 0) ? deliver_ok(P.a, P.b, "fading-payload-0123456789", 4000) : 0;
+        printf("  [info] Doppler=%.0fHz 22dB: 连接=%s 交付=%s (A.snr=%.1f) [信息性,非断言]\n",
+               dopplers[c], t >= 0 ? "OK" : "FAIL", deliv ? "OK" : "FAIL", atcp_get_stats(P.a).snr_db);
+        /* 纯信息性：本场景能运行至完成即证明无崩溃；超域行为不作硬断言 */
+        pair_free(&P);
+    }
+}
+
 static void scenario_stress(double snr, const char *label)
 {
     printf("\n=== 场景4: 持续压力(双向连续发送) [%s SNR=%.0f] ===\n", label, snr);
@@ -428,6 +472,7 @@ int main(void)
     scenario_awgn();
     scenario_multipath();
     scenario_distortion();
+    scenario_fading();
     scenario_stress(200.0, "clean");
     scenario_stress(26.0, "awgn26");
     printf("\n################ %d passed, %d failed ################\n", g_pass, g_fail);
