@@ -429,7 +429,9 @@ static void scenario_fading(void)
 static void scenario_throughput(void)
 {
     printf("\n=== 场景8: 吞吐(尽量跑满理论速度) — 单向 A->B 满负荷, 按空口时间计 goodput ===\n");
-    g_rate_limit = 2720;   /* 一整帧/tick(帧对齐，避免子符号块使 AGC/解调失稳)；tick_both 同步按空口时间推进时钟 */
+    /* 整帧/tick(帧对齐，避免子符号块使 AGC/解调失稳)；tick_both 同步按空口时间推进时钟。
+     * 取 QPSK 最坏帧(n_train + 1信令场 + 6数据 = 9 符号)为预算, 保证任意阶数下整帧写入不被截断。 */
+    g_rate_limit = 9 * (512 + 32);   /* = 4896 */
     pair_t P; pair_make(&P, 200.0);          /* 干净信道测上限 */
     int t = wait_connected(P.a, P.b, 8000);
     CHECK(t >= 0, "吞吐测试初始连接");
@@ -459,12 +461,12 @@ static void scenario_throughput(void)
     int n_data = ((255 * 8 + bps - 1) / bps + n_subs - 1) / n_subs;
     double sym_per_s = (double)cfg.sample_rate / symbol_samples;
     double code_rate = (255.0 - cfg.rs_nsym) / 255.0;
-    double frame_eff = (double)n_data / (cfg.n_train + n_data);
+    double frame_eff = (double)n_data / (cfg.n_train + 1 + n_data);   /* +1: 每帧含 1 个 QPSK 信令场符号 */
     double theo_kbps = (double)n_subs * bps * sym_per_s * code_rate * frame_eff / 1000.0;
 
-    printf("  QAM=%d 理论上限≈%.1f kbps, 实测 goodput=%.1f kbps (%.0f%%), 交付=%ld B, 空口=%.1fs, 重传=%u  [B: state=%d frames_rx=%u snr=%.1f]\n",
+    printf("  QAM=%d 理论上限≈%.1f kbps, 实测 goodput=%.1f kbps (%.0f%%), 交付=%ld B, 空口=%.1fs, 重传=%u reconn=%u  [B: state=%d frames_rx=%u snr=%.1f]\n",
            qam, theo_kbps, ach_kbps, theo_kbps > 0 ? ach_kbps / theo_kbps * 100.0 : 0, delivered, airtime_s,
-           atcp_get_stats(P.a).retransmit_count,
+           atcp_get_stats(P.a).retransmit_count, atcp_get_stats(P.a).reconnect_count,
            (int)atcp_get_state(P.b), atcp_get_stats(P.b).frames_received, atcp_get_stats(P.b).snr_db);
     CHECK(delivered >= 2048 && atcp_get_state(P.b) == ATCP_STATE_CONNECTED,
           "满负荷压力下应持续交付且链路存活");
