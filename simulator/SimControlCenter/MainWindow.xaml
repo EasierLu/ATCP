@@ -48,6 +48,7 @@
                 <Separator Margin="10,0" Width="1" Background="#3A3F47"/>
                 <CheckBox Content="PRBS 性能模式" IsChecked="{Binding ModeIsPrbs}" IsEnabled="{Binding NotRunning}" VerticalAlignment="Center"/>
                 <CheckBox Content="压力测试(双向)" IsChecked="{Binding StressMode}" IsEnabled="{Binding NotRunning}" VerticalAlignment="Center" ToolTip="上下位机同时发送固定种子生成的确定性字节流，双向各自统计误码率"/>
+                <CheckBox Content="文件发送(双向)" IsChecked="{Binding ModeIsFile}" IsEnabled="{Binding NotRunning}" VerticalAlignment="Center" ToolTip="上/下位机可各自选择本地文件经 ATCP 内存链路互发，接收端做 SHA-256 完整性校验"/>
                 <TextBlock Text="采样率" VerticalAlignment="Center" Margin="12,0,4,0"/>
                 <ComboBox ItemsSource="{Binding SampleRates}" SelectedItem="{Binding SelectedSampleRate}" IsEnabled="{Binding NotRunning}" Width="80" VerticalAlignment="Center"/>
                 <TextBlock Text="QAM" VerticalAlignment="Center" Margin="12,0,4,0"/>
@@ -295,6 +296,48 @@
                         </DataGrid>
                         <GroupBox Grid.Column="1" Header="SNR — Goodput 曲线 (X: 扫描点)">
                             <local:TracePlot x:Name="SweepPlot"/>
+                        </GroupBox>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
+            <!-- ===== Tab 4: 文件传输 ===== -->
+            <TabItem Header="文件传输">
+                <Grid Margin="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" TextWrapping="Wrap" Margin="4,2,4,8" Foreground="#9AA2AC"
+                               Text="文件发送模拟（需以顶栏『文件发送』模式启动）：上/下位机可各自选择本地文件，经 ATCP 内存链路互传；接收端重组后做 SHA-256 完整性校验，并将文件保存到可执行目录下的 received/ 。受链路速率所限，建议使用较小文件演示。"/>
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <GroupBox Grid.Column="0" Header="上位机 → 下位机" VerticalAlignment="Top">
+                            <StackPanel>
+                                <Button Content="选择文件并从上位机发送" Command="{Binding SendUpperFileCommand}" HorizontalAlignment="Left" Margin="0,2,0,4"/>
+                                <TextBlock Text="发送端（上位机）" Margin="2,8,2,0"/>
+                                <ProgressBar Height="16" Minimum="0" Maximum="100" Value="{Binding U2LTxPercent, Mode=OneWay}" Foreground="#2D6CDF" Background="#2A2E35"/>
+                                <TextBlock Text="{Binding U2LTxText}" TextWrapping="Wrap" FontSize="12" Margin="2,2,2,0"/>
+                                <TextBlock Text="接收端（下位机）" Margin="2,10,2,0"/>
+                                <ProgressBar Height="16" Minimum="0" Maximum="100" Value="{Binding U2LRxPercent, Mode=OneWay}" Foreground="#2E9E5B" Background="#2A2E35"/>
+                                <TextBlock Text="{Binding U2LRxText}" TextWrapping="Wrap" FontSize="12" Foreground="#FFD479" Margin="2,2,2,0"/>
+                            </StackPanel>
+                        </GroupBox>
+
+                        <GroupBox Grid.Column="1" Header="下位机 → 上位机" VerticalAlignment="Top">
+                            <StackPanel>
+                                <Button Content="选择文件并从下位机发送" Command="{Binding SendLowerFileCommand}" HorizontalAlignment="Left" Margin="0,2,0,4"/>
+                                <TextBlock Text="发送端（下位机）" Margin="2,8,2,0"/>
+                                <ProgressBar Height="16" Minimum="0" Maximum="100" Value="{Binding L2UTxPercent, Mode=OneWay}" Foreground="#2D6CDF" Background="#2A2E35"/>
+                                <TextBlock Text="{Binding L2UTxText}" TextWrapping="Wrap" FontSize="12" Margin="2,2,2,0"/>
+                                <TextBlock Text="接收端（上位机）" Margin="2,10,2,0"/>
+                                <ProgressBar Height="16" Minimum="0" Maximum="100" Value="{Binding L2URxPercent, Mode=OneWay}" Foreground="#2E9E5B" Background="#2A2E35"/>
+                                <TextBlock Text="{Binding L2URxText}" TextWrapping="Wrap" FontSize="12" Foreground="#FFD479" Margin="2,2,2,0"/>
+                            </StackPanel>
                         </GroupBox>
                     </Grid>
                 </Grid>

@@ -14,23 +14,16 @@ public sealed record SweepRow(
     long Retransmits, long SeqGaps, double DeliveredBer);
 
 /// <summary>
-/// 主视图模型：中间件在本进程内运行（无 ATCP 依赖→稳定，承载信道模型）；
-/// 上/下位机作为独立子进程运行（ATCP 库为单实例/单进程设计，进程内多实例会崩溃），
-/// 通过遥测 JSON 文件回报指标。提供信道实时调参、指标遥测、PRBS 测试与 SNR 扫描。
+/// 主视图模型：合并后的单一仿真。上/下位机两个 ATCP 实例(atcp.dll + atcp2.dll 隔离副本)
+/// 与信道模型全部在本进程内、由单线程编排(LoopbackSimulator)，经内存信道直接互联，
+/// 不再使用 socket / 子进程 / 文件 IPC。提供信道实时调参、指标遥测、PRBS/压力测试、
+/// SNR 扫描，以及双向文件发送模拟(带 SHA-256 完整性校验)。
 /// </summary>
 public sealed class MainViewModel : ObservableObject
 {
-    // 默认开启 AWGN(SNR=30dB) 作为损伤演示（atcp.dll 已修复负偏移越界崩溃，可安全施加损伤）。
+    // 默认开启 AWGN(SNR=30dB) 作为损伤演示。
     private readonly ChannelConfig _channel = new() { SnrDb = 30.0, AwgnEnabled = true };
-    private readonly MiddlewareEngine _mid;
-
-    // 上/下位机作为独立子进程运行
-    private System.Diagnostics.Process? _procUpper;
-    private System.Diagnostics.Process? _procLower;
-    private readonly string _upperTelemPath = Path.Combine(AppContext.BaseDirectory, "upper.telemetry.json");
-    private readonly string _lowerTelemPath = Path.Combine(AppContext.BaseDirectory, "lower.telemetry.json");
-    private volatile RoleTelemetryDto? _upDto;
-    private volatile RoleTelemetryDto? _lowDto;
+    private LoopbackSimulator? _sim;
 
     private readonly ConcurrentQueue<string> _logQueue = new();
     private CancellationTokenSource? _sweepCts;
@@ -58,19 +51,21 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand RunSweepCommand { get; }
     public RelayCommand StopSweepCommand { get; }
     public RelayCommand ExportCsvCommand { get; }
+    public RelayCommand SendUpperFileCommand { get; }
+    public RelayCommand SendLowerFileCommand { get; }
 
     public MainViewModel()
     {
-        _mid = new MiddlewareEngine(_channel) { Logger = EnqueueLog };
-
         StartCommand = new RelayCommand(Start, () => !IsRunning);
         StopCommand = new RelayCommand(Stop, () => IsRunning);
         ApplyPresetCommand = new RelayCommand(ApplyPreset);
         RunSweepCommand = new RelayCommand(RunSweep, () => IsRunning && (ModeIsPrbs || StressMode) && !IsSweeping);
         StopSweepCommand = new RelayCommand(() => _sweepCts?.Cancel(), () => IsSweeping);
         ExportCsvCommand = new RelayCommand(ExportCsv, () => SweepResults.Count > 0);
+        SendUpperFileCommand = new RelayCommand(() => PickAndSend(upper: true), () => IsRunning && ModeIsFile);
+        SendLowerFileCommand = new RelayCommand(() => PickAndSend(upper: false), () => IsRunning && ModeIsFile);
 
-        EnqueueLog("[控制中心] 就绪。选择模式/信道参数后点击 [启动]。");
+        EnqueueLog("[控制中心] 就绪。选择模式/信道参数后点击 [启动]。（全部在本进程内内存互联，无 socket）");
     }
 
     /* ===================== 运行状态 ===================== */
@@ -86,13 +81,17 @@ public sealed class MainViewModel : ObservableObject
 
     /* ===================== 配置选择 ===================== */
     private bool _modeIsPrbs;
-    public bool ModeIsPrbs { get => _modeIsPrbs; set { if (SetField(ref _modeIsPrbs, value)) { if (value) StressMode = false; OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
+    public bool ModeIsPrbs { get => _modeIsPrbs; set { if (SetField(ref _modeIsPrbs, value)) { if (value) { StressMode = false; ModeIsFile = false; } OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
 
-    // 双向压力测试模式（与 PRBS 单向互斥）：上下位机同时发送确定性 PRBS，双向各自统计 BER。
+    // 双向压力测试模式（与其他模式互斥）。
     private bool _stressMode;
-    public bool StressMode { get => _stressMode; set { if (SetField(ref _stressMode, value)) { if (value) ModeIsPrbs = false; OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
+    public bool StressMode { get => _stressMode; set { if (SetField(ref _stressMode, value)) { if (value) { ModeIsPrbs = false; ModeIsFile = false; } OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
 
-    public string ModeText => _stressMode ? "压力测试(双向)" : (_modeIsPrbs ? "PRBS 性能测试" : "文本回显");
+    // 文件发送模拟模式（与其他模式互斥）。
+    private bool _modeIsFile;
+    public bool ModeIsFile { get => _modeIsFile; set { if (SetField(ref _modeIsFile, value)) { if (value) { ModeIsPrbs = false; StressMode = false; } OnPropertyChanged(nameof(ModeText)); RaiseCommands(); } } }
+
+    public string ModeText => _modeIsFile ? "文件发送(双向)" : (_stressMode ? "压力测试(双向)" : (_modeIsPrbs ? "PRBS 性能测试" : "文本回显"));
 
     public int[] SampleRates { get; } = { 44100, 48000, 96000, 192000 };
     private int _selectedSampleRate = 44100;
@@ -137,42 +136,46 @@ public sealed class MainViewModel : ObservableObject
     public double SweepStepDb { get => _sweepStep; set => SetField(ref _sweepStep, value); }
     public double SweepDwellSec { get => _sweepDwell; set => SetField(ref _sweepDwell, value); }
 
+    /* ===================== 文件传输显示 ===================== */
+    private string _u2lTxText = "—"; public string U2LTxText { get => _u2lTxText; private set => SetField(ref _u2lTxText, value); }
+    private double _u2lTxPercent; public double U2LTxPercent { get => _u2lTxPercent; private set => SetField(ref _u2lTxPercent, value); }
+    private string _u2lRxText = "—"; public string U2LRxText { get => _u2lRxText; private set => SetField(ref _u2lRxText, value); }
+    private double _u2lRxPercent; public double U2LRxPercent { get => _u2lRxPercent; private set => SetField(ref _u2lRxPercent, value); }
+    private string _l2uTxText = "—"; public string L2UTxText { get => _l2uTxText; private set => SetField(ref _l2uTxText, value); }
+    private double _l2uTxPercent; public double L2UTxPercent { get => _l2uTxPercent; private set => SetField(ref _l2uTxPercent, value); }
+    private string _l2uRxText = "—"; public string L2URxText { get => _l2uRxText; private set => SetField(ref _l2uRxText, value); }
+    private double _l2uRxPercent; public double L2URxPercent { get => _l2uRxPercent; private set => SetField(ref _l2uRxPercent, value); }
+
     /* ===================== 波形访问（供 code-behind 绘图） ===================== */
-    public float[] GetWaveform(bool downlink) => _mid.GetWaveform(downlink);
+    public float[] GetWaveform(bool downlink) => _sim?.Channel.GetWaveform(downlink) ?? Array.Empty<float>();
 
     /* ===================== 编排 ===================== */
     private void Start()
     {
         if (IsRunning) return;
         StatusText = "启动中...";
-        Task.Run(() =>
+        var mode = ModeIsFile ? RoleMode.File : (StressMode ? RoleMode.Stress : (ModeIsPrbs ? RoleMode.Prbs : RoleMode.Text));
+        _channel.SampleRate = SelectedSampleRate;
+
+        var cfg = AtcpConfig.Default();
+        cfg.SampleRate = SelectedSampleRate;
+        cfg.QamOrder = SelectedQamOrder;
+
+        try
         {
-            try
-            {
-                var mode = StressMode ? RoleMode.Stress : (ModeIsPrbs ? RoleMode.Prbs : RoleMode.Text);
-                _channel.SampleRate = SelectedSampleRate;
-
-                TryDelete(_upperTelemPath);
-                TryDelete(_lowerTelemPath);
-                _upDto = null; _lowDto = null;
-
-                // 中间件在本进程内运行（无 ATCP 依赖 → 稳定），承载信道模型
-                _mid.Start();
-
-                // 上/下位机作为独立子进程（各自单一 ATCP 实例 → 稳定）
-                _procLower = LaunchChild("SimLower", 'L', _lowerTelemPath, mode);
-                _procUpper = LaunchChild("SimUpper", 'U', _upperTelemPath, mode);
-
-                UI(() => { IsRunning = true; StatusText = "运行中"; });
-            }
-            catch (Exception ex)
-            {
-                EnqueueLog($"[启动] 失败: {ex.Message}");
-                KillChildren();
-                try { _mid.Stop(); } catch { }
-                UI(() => { IsRunning = false; StatusText = "启动失败"; });
-            }
-        });
+            _sim = new LoopbackSimulator(_channel, mode, cfg) { Logger = EnqueueLog };
+            _sim.Start();
+            IsRunning = true;
+            StatusText = "运行中";
+        }
+        catch (Exception ex)
+        {
+            EnqueueLog($"[启动] 失败: {ex.Message}");
+            try { _sim?.Stop(); } catch { }
+            _sim = null;
+            IsRunning = false;
+            StatusText = "启动失败";
+        }
     }
 
     private void Stop()
@@ -181,75 +184,46 @@ public sealed class MainViewModel : ObservableObject
         _stopping = true;
         StatusText = "停止中...";
         _sweepCts?.Cancel();
+        var sim = _sim;
         Task.Run(() =>
         {
-            KillChildren();
-            try { _mid.Stop(); } catch { }
-            UI(() => { IsRunning = false; StatusText = "已停止"; _stopping = false; });
+            try { sim?.Stop(); } catch { }
+            UI(() => { _sim = null; IsRunning = false; StatusText = "已停止"; _stopping = false; ResetFileTexts(); });
         });
     }
-
-    /* ===================== 子进程管理 ===================== */
-    private System.Diagnostics.Process LaunchChild(string project, char role, string telemPath, RoleMode mode)
-    {
-        string exe = ResolveExe(project);
-        if (!File.Exists(exe))
-            throw new FileNotFoundException($"未找到子进程可执行文件: {exe}（请先构建 {project}）");
-
-        var psi = new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = exe,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
-            StandardErrorEncoding = System.Text.Encoding.UTF8,
-        };
-        psi.ArgumentList.Add("127.0.0.1");
-        if (mode == RoleMode.Stress) psi.ArgumentList.Add("--stress");
-        else if (mode == RoleMode.Prbs) psi.ArgumentList.Add("--prbs");
-        psi.ArgumentList.Add($"--telemetry={telemPath}");
-
-        var p = new System.Diagnostics.Process { StartInfo = psi, EnableRaisingEvents = true };
-        p.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) EnqueueLog($"[{role}] {e.Data}"); };
-        p.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) EnqueueLog($"[{role}!] {e.Data}"); };
-        p.Exited += (_, _) => { if (IsRunning) EnqueueLog($"[{role}] 子进程已退出 (code={SafeExitCode(p)})"); };
-        p.Start();
-        p.BeginOutputReadLine();
-        p.BeginErrorReadLine();
-        EnqueueLog($"[{role}] 已启动子进程 (PID {p.Id})");
-        return p;
-    }
-
-    private static int SafeExitCode(System.Diagnostics.Process p)
-    { try { return p.ExitCode; } catch { return -1; } }
-
-    private static string ResolveExe(string project)
-    {
-        string baseDir = AppContext.BaseDirectory;
-        string config = baseDir.Contains(@"\Release\", StringComparison.OrdinalIgnoreCase) ? "Release" : "Debug";
-        return Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..",
-            project, "bin", config, "net9.0", project + ".exe"));
-    }
-
-    private void KillChildren()
-    {
-        foreach (var p in new[] { _procUpper, _procLower })
-        {
-            try { if (p != null && !p.HasExited) p.Kill(entireProcessTree: true); } catch { }
-            try { p?.Dispose(); } catch { }
-        }
-        _procUpper = null; _procLower = null;
-    }
-
-    private static void TryDelete(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
 
     private void ApplyPreset()
     {
         _channel.ApplyPreset(SelectedPreset);
         RaiseChannelProps();
         EnqueueLog($"[信道] 已应用预设: {SelectedPreset}");
+    }
+
+    /* ===================== 文件发送 ===================== */
+    private void PickAndSend(bool upper)
+    {
+        var sim = _sim;
+        if (sim == null || !sim.Ready) { EnqueueLog("[文件] 仿真未就绪，请先启动。"); return; }
+        var dlg = new Microsoft.Win32.OpenFileDialog { Title = upper ? "选择要从上位机发送的文件" : "选择要从下位机发送的文件" };
+        if (dlg.ShowDialog() != true) return;
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(dlg.FileName);
+            string name = Path.GetFileName(dlg.FileName);
+            if (bytes.Length > 4 * 1024 * 1024)
+                EnqueueLog($"[文件] 注意: 文件较大({bytes.Length / 1024}KB)，受链路速率所限传输可能较慢。");
+            var eng = upper ? (RoleEngine?)sim.Upper : sim.Lower;
+            if (eng == null) { EnqueueLog("[文件] 引擎未就绪。"); return; }
+            eng.SendFile(bytes, name);
+            EnqueueLog($"[文件] {(upper ? "上位机→下位机" : "下位机→上位机")} 已排队发送: {name} ({bytes.Length} 字节)");
+        }
+        catch (Exception ex) { EnqueueLog($"[文件] 读取失败: {ex.Message}"); }
+    }
+
+    private void ResetFileTexts()
+    {
+        U2LTxText = U2LRxText = L2UTxText = L2URxText = "—";
+        U2LTxPercent = U2LRxPercent = L2UTxPercent = L2URxPercent = 0;
     }
 
     /* ===================== SNR 扫描 ===================== */
@@ -273,20 +247,20 @@ public sealed class MainViewModel : ObservableObject
                 {
                     UI(() => { AwgnEnabled = true; SnrDb = Math.Round(snr, 2); });
 
-                    var d0 = _lowDto;
-                    long r0 = d0?.RetransmitCount ?? 0, g0 = d0?.PrbsSeqGaps ?? 0;
-                    long be0 = d0?.PrbsBitErrors ?? 0, bc0 = d0?.PrbsBitsChecked ?? 0;
+                    var d0 = _sim?.Lower?.GetSnapshot();
+                    long r0 = d0?.Stats.RetransmitCount ?? 0, g0 = d0?.Prbs.SeqGaps ?? 0;
+                    long be0 = d0?.Prbs.BitErrors ?? 0, bc0 = d0?.Prbs.BitsChecked ?? 0;
 
                     int waited = 0;
                     while (waited < dwellMs && !ct.IsCancellationRequested) { Thread.Sleep(100); waited += 100; }
 
-                    var d1 = _lowDto;
-                    long dbe = (d1?.PrbsBitErrors ?? 0) - be0, dbc = (d1?.PrbsBitsChecked ?? 0) - bc0;
+                    var d1 = _sim?.Lower?.GetSnapshot();
+                    long dbe = (d1?.Prbs.BitErrors ?? 0) - be0, dbc = (d1?.Prbs.BitsChecked ?? 0) - bc0;
                     double ber = dbc > 0 ? (double)dbe / dbc : 0.0;
                     var row = new SweepRow(
-                        Math.Round(snr, 1), Math.Round(d1?.SnrDb ?? 0.0, 1),
+                        Math.Round(snr, 1), Math.Round(d1?.Stats.SnrDb ?? 0.0, 1),
                         Math.Round((d1?.GoodputBps ?? 0.0) / 1000.0, 2),
-                        (long)(d1?.RetransmitCount ?? 0) - r0, (d1?.PrbsSeqGaps ?? 0) - g0, ber);
+                        (d1?.Stats.RetransmitCount ?? 0) - r0, (d1?.Prbs.SeqGaps ?? 0) - g0, ber);
                     UI(() => { SweepResults.Add(row); ExportCsvCommand.RaiseCanExecuteChanged(); });
                 }
                 EnqueueLog("[扫描] 完成。");
@@ -327,30 +301,65 @@ public sealed class MainViewModel : ObservableObject
 
         if (!IsRunning) return;
 
-        // 子进程崩溃检测（重度信道可能触发 atcp.dll 已知稳定性问题）：清洁停止，不抛摆。
-        if (!_stopping && ((_procUpper?.HasExited ?? false) || (_procLower?.HasExited ?? false)))
+        var sim = _sim;
+        if (sim == null) return;
+
+        // 运行期错误检测（隔离副本 + 单线程编排应稳定；异常时清洁停止）
+        if (!_stopping && sim.Error != null)
         {
-            EnqueueLog("[控制中心] 上/下位机子进程异常退出（当前信道较恶劣，可能触发了 atcp.dll 的已知稳定性问题）。已停止会话，请提高 SNR 或减轻信道损伤后重试。");
-            StatusText = "子进程异常退出";
+            EnqueueLog($"[控制中心] 仿真异常: {sim.Error}。已停止会话。");
+            StatusText = "运行异常";
             Stop();
             return;
         }
 
-        var up = RoleTelemetryDto.TryReadFromFile(_upperTelemPath);
-        var low = RoleTelemetryDto.TryReadFromFile(_lowerTelemPath);
-        if (up != null) _upDto = up;
-        if (low != null) _lowDto = low;
-
-        var upSnap = _upDto?.ToSnapshot() ?? default;
-        var lowSnap = _lowDto?.ToSnapshot() ?? default;
-        var mid = _mid.GetSnapshot();
+        var upSnap = sim.Upper?.GetSnapshot() ?? default;
+        var lowSnap = sim.Lower?.GetSnapshot() ?? default;
+        var mid = sim.Channel.GetSnapshot();
         Metrics.Update(upSnap, lowSnap, mid);
 
         Push(_upGoodput, upSnap.GoodputBps / 1000.0);
         Push(_upSnr, upSnap.Stats.SnrDb);
         Push(_lowGoodput, lowSnap.GoodputBps / 1000.0);
         Push(_lowSnr, lowSnap.Stats.SnrDb);
+
+        // 文件传输进度（双向）
+        if (ModeIsFile && sim.Ready)
+        {
+            var uf = sim.Upper?.GetFileSnapshot() ?? default;
+            var lf = sim.Lower?.GetFileSnapshot() ?? default;
+            // 上→下：上位机发送(uf.Tx) + 下位机接收(lf.Rx)
+            (U2LTxText, U2LTxPercent) = FmtTx(uf.TxActive, uf.TxName, uf.TxSent, uf.TxTotal);
+            (U2LRxText, U2LRxPercent) = FmtRx(lf.RxName, lf.RxReceived, lf.RxTotal, lf.RxComplete, lf.RxVerified, lf.RxSavedPath);
+            // 下→上：下位机发送(lf.Tx) + 上位机接收(uf.Rx)
+            (L2UTxText, L2UTxPercent) = FmtTx(lf.TxActive, lf.TxName, lf.TxSent, lf.TxTotal);
+            (L2URxText, L2URxPercent) = FmtRx(uf.RxName, uf.RxReceived, uf.RxTotal, uf.RxComplete, uf.RxVerified, uf.RxSavedPath);
+        }
     }
+
+    private static (string, double) FmtTx(bool active, string name, long sent, long total)
+    {
+        if (total <= 0) return (active ? "准备中…" : "—", 0);
+        double pct = Math.Min(100.0, sent * 100.0 / total);
+        string tail = sent >= total ? "已发送✓" : "发送中";
+        return ($"{name}: {FmtBytes(sent)}/{FmtBytes(total)} ({pct:F0}%) {tail}", pct);
+    }
+
+    private static (string, double) FmtRx(string name, long recv, long total, bool complete, bool verified, string saved)
+    {
+        if (total <= 0 && !complete) return ("—", 0);
+        double pct = total > 0 ? Math.Min(100.0, recv * 100.0 / total) : 0;
+        if (complete)
+        {
+            string vr = verified ? "完整性一致 ✓" : "完整性不一致 ✗";
+            string sp = string.IsNullOrEmpty(saved) ? "" : $" → {Path.GetFileName(saved)}";
+            return ($"{name}: {FmtBytes(total)} 接收完成，{vr}{sp}", 100);
+        }
+        return ($"{name}: {FmtBytes(recv)}/{FmtBytes(total)} ({pct:F0}%) 接收中", pct);
+    }
+
+    private static string FmtBytes(long n)
+        => n >= 1024 * 1024 ? $"{n / (1024.0 * 1024.0):F2} MB" : (n >= 1024 ? $"{n / 1024.0:F1} KB" : $"{n} B");
 
     private static void Push(List<double> list, double v)
     {
@@ -368,6 +377,8 @@ public sealed class MainViewModel : ObservableObject
         RunSweepCommand.RaiseCanExecuteChanged();
         StopSweepCommand.RaiseCanExecuteChanged();
         ExportCsvCommand.RaiseCanExecuteChanged();
+        SendUpperFileCommand.RaiseCanExecuteChanged();
+        SendLowerFileCommand.RaiseCanExecuteChanged();
     }
 
     private void RaiseChannelProps()
@@ -392,7 +403,7 @@ public sealed class MainViewModel : ObservableObject
     public void Shutdown()
     {
         _sweepCts?.Cancel();
-        KillChildren();
-        try { _mid.Stop(); } catch { }
+        try { _sim?.Stop(); } catch { }
+        _sim = null;
     }
 }

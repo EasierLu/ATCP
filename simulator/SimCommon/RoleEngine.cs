@@ -1,23 +1,27 @@
 /*
- * RoleEngine.cs - 上位机/下位机可复用引擎
+ * RoleEngine.cs - 上位机/下位机可复用引擎（进程内内存信道版）
  *
- * 将原 SimUpper/SimLower 的 Program.cs 主逻辑抽象为可复用引擎：
- *   - 封装 TcpAudioTransport + ATCP 实例 + tick 循环（后台线程）
- *   - 暴露线程安全遥测快照（RoleSnapshot）供 GUI 绑定
- *   - 支持 Text（文本回显）与 Prbs（伪随机序列性能测试）两种模式
+ * 将上/下位机主逻辑抽象为可复用引擎：
+ *   - 封装 InMemoryAudioTransport(内存信道) + ATCP 实例 + tick 循环
+ *   - 暴露线程安全遥测快照(RoleSnapshot)供 GUI 绑定
+ *   - 支持 Text(文本回显) / Prbs(伪随机序列性能测试) / Stress(双向压力) / File(文件发送模拟) 四种模式
  *
- * 并发说明：atcp_get_stats/state/link_quality 均为 const 只读，GUI 线程与 tick 线程
- *           并发调用仅可能读到瞬时不一致值（监控用途可接受），无内存安全问题。
+ * 关键：ATCP 库为“单实例/单进程 + 单线程”设计（全局 FFT plan 非线程安全）。
+ *   同一进程内运行上/下位机两个实例时，必须：
+ *     (1) 各自加载独立的 DLL 副本(atcp.dll / atcp2.dll)以隔离全局状态；
+ *     (2) 由同一线程顺序驱动两个实例的 TickOnce()。
+ *   上/下位机经共享的 InMemoryChannel 直接在内存中互联，不使用任何 socket。
  */
 
 using System;
+using System.IO;
 using System.Text;
 using System.Threading;
 
 namespace SimCommon;
 
-/// <summary>引擎工作模式。Stress = 双向压力测试（上下位机同时发送确定性 PRBS 并各自校验 BER）。</summary>
-public enum RoleMode { Text = 0, Prbs = 1, Stress = 2 }
+/// <summary>引擎工作模式。Stress = 双向压力；File = 文件发送模拟（双向可各自发送）。</summary>
+public enum RoleMode { Text = 0, Prbs = 1, Stress = 2, File = 3 }
 
 /// <summary>角色（上/下位机）遥测快照。</summary>
 public readonly record struct RoleSnapshot(
@@ -38,11 +42,11 @@ public abstract class RoleEngine : IDisposable
 {
     protected readonly AtcpLib _lib;
     protected readonly AtcpConfig _config;
-    protected readonly string _host;
+    protected readonly InMemoryChannel _channel;
     public RoleMode Mode { get; }
     public Action<string>? Logger { get; set; }
 
-    protected TcpAudioTransport? _transport;
+    protected InMemoryAudioTransport? _transport;
     protected IntPtr _inst;
     private AtcpPlatform _platform;   // 保持引用以防 GC
     private Thread? _thread;
@@ -61,9 +65,22 @@ public abstract class RoleEngine : IDisposable
     private DateTime _lastGpTime = DateTime.UtcNow;
     private double _goodputBps;
 
-    // PRBS / 压力测试收发状态（Stress 模式下上下位机双向同时收发）
+    // PRBS / 压力测试收发状态
     private byte[]? _prbsPending;
     private readonly byte[] _prbsRecvBuf = new byte[4096];
+
+    // ===== 文件发送模拟状态 =====
+    private const int FileChunk = 2048;
+    private readonly object _fileLock = new();
+    private (string name, byte[] bytes)? _sendRequest;
+    private readonly FileTxState _fileTx = new();
+    private readonly FileRxState _fileRx = new();
+    private byte[]? _fileTxPending;
+    private readonly byte[] _fileRecvBuf = new byte[4096];
+    private volatile bool _fileRxSaved;
+    private volatile string _fileRxSavedPath = "";
+    /// <summary>接收文件保存目录（默认可执行目录下 received/）。</summary>
+    public string FileSaveDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "received");
 
     /// <summary>是否按 PRBS 逻辑收发/统计（PRBS 单向 或 Stress 双向）。</summary>
     protected bool IsPrbsLike => Mode == RoleMode.Prbs || Mode == RoleMode.Stress;
@@ -71,27 +88,26 @@ public abstract class RoleEngine : IDisposable
     public abstract char Role { get; }
     protected abstract string ConnectVerb { get; }
 
-    protected RoleEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, string host, int prbsOrder, int prbsPayload)
+    protected RoleEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, InMemoryChannel channel,
+        int prbsOrder, int prbsPayload)
     {
         _lib = lib;
         _config = config;
         Mode = mode;
-        _host = host;
+        _channel = channel;
         _prbs = new PrbsTester(prbsOrder, prbsPayload);
     }
 
     protected void Log(string m) => (Logger ?? Console.WriteLine).Invoke(m);
 
     /// <summary>
-    /// 建立连接并完成预热（不启动内部线程）。
+    /// 创建 ATCP 实例并完成预热（不启动内部线程）。
     /// 用于外部单线程驱动（GUI 进程内编排）：多实例必须由同一线程驱动，
-    /// 因为 ATCP 库的全局 FFT plan (g_fft_plan) 非线程安全，多实例并发会崩溃。
+    /// 因为 ATCP 库的全局 FFT plan 非线程安全。
     /// </summary>
     public void Prepare()
     {
-        _transport = new TcpAudioTransport { Logger = Logger };
-        _transport.Connect(_host, 9001, 9002, 9003, Role);
-
+        _transport = new InMemoryAudioTransport(_channel, Role) { Logger = Logger };
         var cfg = _config;
         _platform = _transport.CreatePlatform();
         _inst = _lib.CreateWithConfig(ref cfg, ref _platform);
@@ -107,7 +123,7 @@ public abstract class RoleEngine : IDisposable
         try { _lib.Tick(_inst); } catch { /* ignore warmup */ }
     }
 
-    /// <summary>自驱动启动（内部线程）。适用于独立进程（控制台）单实例场景。</summary>
+    /// <summary>自驱动启动（内部线程）。适用于独立单实例场景。</summary>
     public void Start()
     {
         Prepare();
@@ -126,9 +142,8 @@ public abstract class RoleEngine : IDisposable
     }
 
     /// <summary>
-    /// 驱动一次协议栈 tick + 数据处理。
-    /// 外部驱动线程（GUI）应对多个实例顺序调用本方法，
-    /// 以避免 ATCP 库全局 FFT plan 等非线程安全状态在多实例并发时崩溃。
+    /// 驱动一次协议栈 tick + 数据处理。外部驱动线程（GUI）应对上/下位机顺序调用本方法，
+    /// 以避免 ATCP 库全局状态在多实例并发时崩溃。
     /// </summary>
     public void TickOnce()
     {
@@ -186,6 +201,79 @@ public abstract class RoleEngine : IDisposable
         }
     }
 
+    /* ===== 文件发送模拟 ===== */
+
+    /// <summary>请求发送一个文件（GUI 线程调用；由仿真线程在空闲时开始）。</summary>
+    public void SendFile(byte[] bytes, string name)
+    {
+        lock (_fileLock) _sendRequest = (name, bytes ?? Array.Empty<byte>());
+        Log($"[{Role}] 请求发送文件: {name} ({bytes?.Length ?? 0} 字节)");
+    }
+
+    /// <summary>文件模式：泵动发送(分块) + 接收重组 + 完成后校验保存。</summary>
+    protected void PumpFileTransfer(IntPtr inst)
+    {
+        // 空闲时接受新的发送请求
+        if (!_fileTx.Active && _fileTxPending == null)
+        {
+            (string name, byte[] bytes)? req = null;
+            lock (_fileLock) { if (_sendRequest.HasValue) { req = _sendRequest; _sendRequest = null; } }
+            if (req.HasValue)
+            {
+                _fileTx.Begin(req.Value.name, req.Value.bytes);
+                CountSentApp();
+                Log($"[{Role}] 开始发送文件: {req.Value.name} ({req.Value.bytes.Length} 字节)");
+            }
+        }
+
+        // 发送：分块推进（ErrBusy 时保留当前块下 tick 重试）
+        _fileTxPending ??= _fileTx.NextChunk(FileChunk);
+        if (_fileTxPending != null)
+        {
+            int rc = _lib.Send(inst, _fileTxPending, (nuint)_fileTxPending.Length);
+            if ((AtcpStatus)rc == AtcpStatus.Ok) _fileTxPending = null;
+        }
+
+        // 接收：排空所有已交付字节喂给重组器
+        while (true)
+        {
+            int r = Recv(_fileRecvBuf, out int got);
+            if ((AtcpStatus)r == AtcpStatus.Ok && got > 0) _fileRx.Feed(_fileRecvBuf, got);
+            else break;
+        }
+
+        // 完成：保存并校验
+        if (_fileRx.Complete && !_fileRxSaved)
+        {
+            _fileRxSaved = true;
+            CountReceivedApp();
+            try
+            {
+                Directory.CreateDirectory(FileSaveDir);
+                string safe = MakeSafeName(_fileRx.Name);
+                string path = Path.Combine(FileSaveDir, $"recv_{Role}_{safe}");
+                File.WriteAllBytes(path, _fileRx.Payload ?? Array.Empty<byte>());
+                _fileRxSavedPath = path;
+                Log($"[{Role}] 文件接收完成: {_fileRx.Name} ({_fileRx.FileLength} 字节) " +
+                    $"完整性={(_fileRx.Verified ? "一致✓" : "不一致✗")} → {path}");
+            }
+            catch (Exception ex) { Log($"[{Role}] 保存接收文件失败: {ex.Message}"); }
+        }
+    }
+
+    private static string MakeSafeName(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return "file.bin";
+        foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+        return name;
+    }
+
+    /// <summary>文件传输遥测快照（GUI 线程调用）。</summary>
+    public FileTransferSnapshot GetFileSnapshot() => new(
+        _fileTx.Active, _fileTx.Name, _fileTx.FileLength, _fileTx.PayloadSent,
+        _fileRx.Active, _fileRx.Name, _fileRx.FileLength, _fileRx.Received,
+        _fileRx.Complete, _fileRx.Verified, _fileRxSavedPath);
+
     /// <summary>获取遥测快照（GUI 线程调用）。</summary>
     public RoleSnapshot GetSnapshot()
     {
@@ -242,14 +330,16 @@ public sealed class UpperEngine : RoleEngine
     private int _textSeq;
     private readonly byte[] _recvBuf = new byte[4096];
 
-    public UpperEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, string host = "127.0.0.1",
+    public UpperEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, InMemoryChannel channel,
         int prbsOrder = 15, int prbsPayload = 64)
-        : base(lib, config, mode, host, prbsOrder, prbsPayload) { }
+        : base(lib, config, mode, channel, prbsOrder, prbsPayload) { }
 
     protected override int DoConnect(IntPtr inst) => _lib.Connect(inst);
 
     protected override void OnConnectedTick(IntPtr inst)
     {
+        if (Mode == RoleMode.File) { PumpFileTransfer(inst); return; }
+
         // PRBS(单向下行) 与 Stress(双向) 上位机行为一致：持续发送 + 校验接收。
         if (IsPrbsLike)
         {
@@ -294,15 +384,17 @@ public sealed class LowerEngine : RoleEngine
 
     private readonly byte[] _recvBuf = new byte[4096];
 
-    public LowerEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, string host = "127.0.0.1",
+    public LowerEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, InMemoryChannel channel,
         int prbsOrder = 15, int prbsPayload = 64)
-        : base(lib, config, mode, host, prbsOrder, prbsPayload) { }
+        : base(lib, config, mode, channel, prbsOrder, prbsPayload) { }
 
     protected override int DoConnect(IntPtr inst) => _lib.Accept(inst);
 
     protected override void OnConnectedTick(IntPtr inst)
     {
-        // 双向压力：下位机也持续发送 PRBS（上行 QPSK），并校验下行接收 → 两个方向各自统计 BER。
+        if (Mode == RoleMode.File) { PumpFileTransfer(inst); return; }
+
+        // 双向压力：下位机也持续发送 PRBS（上行），并校验下行接收 → 两个方向各自统计 BER。
         if (Mode == RoleMode.Stress)
         {
             PrbsSend(inst);
@@ -310,9 +402,7 @@ public sealed class LowerEngine : RoleEngine
             return;
         }
 
-        // 单向下行测试：仅校验下行 PRBS（不回显）。
-        // 保持上行 9003 仅承载 ACK（轻载），使下行 ARQ 窗口持续推进，
-        // 同时洁净地隔离出下行信道性能（供 SNR 扫描测量）。
+        // 单向下行测试：仅校验下行 PRBS（不回显），洁净隔离下行信道性能。
         if (Mode == RoleMode.Prbs)
         {
             PrbsRecvCheck(inst);

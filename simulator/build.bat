@@ -9,6 +9,11 @@ REM    build.bat                构建 Release(默认); atcp.dll 缺失时自动
 REM    build.bat Debug          构建 Debug
 REM    build.bat Release lib    构建 Release 并强制用 CMake 重建原生 atcp.dll
 REM    build.bat lib            等价于 Release + 强制重建原生库
+REM    build.bat --pause        构建后始终暂停(适用于双击运行)
+REM  注意:
+REM    CI 环境或非交互终端下自动跳过 pause，直接返回退出码。
+REM    跨平台替代命令: dotnet build simulator/ATCP.Simulator.sln -c Release
+REM                    (需先经 cmake 生成 atcp.dll)
 REM ============================================================
 
 set "SIMDIR=%~dp0"
@@ -17,11 +22,13 @@ pushd "%~dp0.." & set "ROOT=%CD%" & popd
 REM ---- 解析参数(顺序无关) ----
 set "CONFIG=Release"
 set "FORCELIB=0"
+set "PAUSEMODE=auto"
 :parseargs
 if "%~1"=="" goto :doneargs
-if /I "%~1"=="Debug"   set "CONFIG=Debug"
-if /I "%~1"=="Release" set "CONFIG=Release"
-if /I "%~1"=="lib"     set "FORCELIB=1"
+if /I "%~1"=="Debug"    set "CONFIG=Debug"
+if /I "%~1"=="Release"  set "CONFIG=Release"
+if /I "%~1"=="lib"      set "FORCELIB=1"
+if /I "%~1"=="--pause"  set "PAUSEMODE=always"
 shift
 goto :parseargs
 :doneargs
@@ -78,8 +85,8 @@ if errorlevel 1 goto :fail
 echo.
 echo ============================================================
 echo   构建成功^!   配置=%CONFIG%
-echo   控制中心 : simulator\SimControlCenter\bin\%CONFIG%\net9.0-windows\SimControlCenter.exe
-echo   或分别运行 : SimMiddleware / SimUpper / SimLower
+echo   单一应用(已合并) : simulator\SimControlCenter\bin\%CONFIG%\net9.0-windows\SimControlCenter.exe
+echo   上/下位机 + 信道均在其进程内内存互联(无 socket/子进程)；无头自检: SimControlCenter.exe --selftest
 echo ============================================================
 set "RC=0"
 goto :end
@@ -90,5 +97,12 @@ echo [失败] 构建中断 ^(errorlevel=%errorlevel%^)。
 set "RC=1"
 
 :end
-pause
+REM ---- 智能 pause: 仅在交互式会话或显式 --pause 时暂停 ----
+if "%PAUSEMODE%"=="always" (
+    pause
+) else if not defined CI (
+    REM 检查标准输入是否为终端（非管道/重定向）
+    powershell -NoProfile -Command "if([Console]::IsInputRedirected){exit 1}else{exit 0}" >nul 2>nul
+    if not errorlevel 1 pause
+)
 exit /b %RC%
