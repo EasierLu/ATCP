@@ -143,6 +143,11 @@ public static class SelfTest
         DiagLink(Log, "AWGN-30dB", chEnabled: true, snr: 30, seconds: 15);
         DiagFileSeq(Log, "AWGN-30dB", chEnabled: true, snr: 30, count: 3, size: 16384);
         DiagFileSeq(Log, "AWGN-30dB-大文件128K", chEnabled: true, snr: 30, count: 1, size: 131072);
+        // 振荡复现: 高 SNR(让 desired=64) + 多径(频选性衰落使 64QAM 实际失败) -> 考验抗振荡
+        var chMp = new ChannelConfig(); chMp.ApplyPreset(ChannelPreset.MildIndoor); chMp.SnrDb = 38;
+        DiagFileChan(Log, "多径+38dB(振荡复现)", chMp, 131072);
+        var chUrban = new ChannelConfig(); chUrban.ApplyPreset(ChannelPreset.MildIndoor); chUrban.SnrDb = 42;
+        DiagFileChan(Log, "多径+42dB(高SNR)", chUrban, 131072);
         DiagStress(Log, "AWGN-30dB", snr: 30, seconds: 45);
         DiagReconnect(Log);
         Log("=== DIAG 结束 ===");
@@ -216,6 +221,37 @@ public static class SelfTest
             }
         }
         catch (Exception ex) { Log($"[file {label}] 异常: {ex.Message}"); }
+        finally { sim.Stop(); }
+    }
+
+    /// <summary>单次文件传输(自定义信道), 跟踪 QAM 阶数波动/切换次数与重传率(检验抗振荡)。</summary>
+    private static void DiagFileChan(Action<string> Log, string label, ChannelConfig ch, int size)
+    {
+        var sim = new LoopbackSimulator(ch, RoleMode.File, AtcpConfig.Default());
+        try
+        {
+            sim.Start();
+            if (!WaitConnected(sim, 10000)) { Log($"[filechan {label}] 未建链"); return; }
+            var data = new byte[size];
+            for (int i = 0; i < size; i++) data[i] = (byte)(i * 7 + 13);
+            sim.Upper!.SendFile(data, "chan.bin");
+            int minQ = 9999, maxQ = 0, flips = 0, lastQ = -1;
+            bool done = false; long t0 = Environment.TickCount64;
+            while (Environment.TickCount64 - t0 < 60000)
+            {
+                Thread.Sleep(100);
+                int q = sim.Upper!.GetSnapshot().Stats.QamOrderCurrent;
+                if (q > 0) { minQ = Math.Min(minQ, q); maxQ = Math.Max(maxQ, q); if (lastQ > 0 && q != lastQ) flips++; lastQ = q; }
+                if (sim.Lower!.GetFileSnapshot().RxCompletedCount >= 1) { done = true; break; }
+            }
+            var us = sim.Upper!.GetSnapshot();
+            var f = sim.Lower!.GetFileSnapshot();
+            double rate = us.Stats.FramesSent > 0 ? (double)us.Stats.RetransmitCount / us.Stats.FramesSent : 0;
+            Log($"[filechan {label}] {(done ? "完成" : "超时")} {f.RxTotal}字节 完整性={(f.RxVerified ? "一致✓" : "不一致✗")} | " +
+                $"U发帧={us.Stats.FramesSent} 重传={us.Stats.RetransmitCount} 重传率={rate:P2} " +
+                $"U.QAM=[{minQ}..{maxQ}] 阶数切换={flips}次 库SNR={sim.Lower!.GetSnapshot().Stats.SnrDb:F1}dB 用时={(Environment.TickCount64 - t0) / 1000.0:F1}s");
+        }
+        catch (Exception ex) { Log($"[filechan {label}] 异常: {ex.Message}"); }
         finally { sim.Stop(); }
     }
 

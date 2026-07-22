@@ -146,6 +146,12 @@ struct atcp_instance {
     int rx_recommended_order; /* 本端(作为接收方)依据入站SNR建议对端发送所用的阶数 */
     int consecutive_success;  /* 连续成功帧计数 */
     int pending_rate_notify;  /* 待通知对端的建议发送阶数（0=无） */
+    /* 升阶探测惩罚(抗 64<->16 振荡)：SNR 估计可能高估高阶可解性(多径/衰落/实现EVM),
+     * 仅靠 SNR 升阶会“升->解码失败->降->SNR又够->再升”反复振荡。故记住最近失败阶,
+     * 在退避期内不再升回该阶; 反复失败则退避翻倍, 从而收敛到实际可靠的阶数。 */
+    int rate_probe_fail_order;       /* 最近因解码失败降级的阶数(0=无) */
+    uint32_t rate_probe_ms;          /* 当前升阶探测退避时长 */
+    uint32_t rate_probe_block_until; /* 在此时刻前不升回失败阶 */
 
     /* 链路质量监控 */
     float snr_ema;
@@ -399,6 +405,9 @@ static void inst_reset_link_state(atcp_instance_t *inst)
     inst->consecutive_success = 0;
     inst->stats.consecutive_crc_fail = 0;
     inst->pending_rate_notify = 0;
+    inst->rate_probe_fail_order = 0;
+    inst->rate_probe_ms = 0;
+    inst->rate_probe_block_until = 0;
     inst->hs_tx_len = 0;
     inst->hs_tx_step = 0;
     inst->hs_rx_step = -1;
@@ -959,9 +968,19 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
                         inst->consecutive_success = 0;
                         /* 接收端驱动: 连续解码失败 -> 建议对端(数据发送方)降低其发送阶数 */
                         if (inst->stats.consecutive_crc_fail >= CRC_FAIL_DEGRADE_THRESHOLD && inst->rx_recommended_order > 4) {
-                            inst->rx_recommended_order = qam_order_downgrade(inst->rx_recommended_order);
+                            int failed = inst->rx_recommended_order;
+                            inst->rx_recommended_order = qam_order_downgrade(failed);
                             inst->pending_rate_notify = inst->rx_recommended_order;
                             inst->stats.consecutive_crc_fail = 0;
+                            /* 探测惩罚: 记住失败阶, 退避期内不再升回; 同一阶反复失败则退避翻倍(8s->..->60s) */
+                            if (failed == inst->rate_probe_fail_order && inst->rate_probe_ms > 0) {
+                                inst->rate_probe_ms *= 2;
+                                if (inst->rate_probe_ms > 60000) inst->rate_probe_ms = 60000;
+                            } else {
+                                inst->rate_probe_fail_order = failed;
+                                inst->rate_probe_ms = 8000;
+                            }
+                            inst->rate_probe_block_until = now + inst->rate_probe_ms;
                         }
                         if (inst->stats.consecutive_crc_fail >= CRC_FAIL_RECONNECT_THRESHOLD && inst->state == ATCP_STATE_CONNECTED) {
 #ifdef ATCP_RECON_DEBUG
@@ -1092,12 +1111,23 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             int desired = snr_to_qam_order(inst->snr_ema, inst->config.snr_margin_db);
             int rec = inst->rx_recommended_order;
             if (rec < 4) rec = 4;
+            /* 失败记忆清除: 已在失败阶(或以上)稳定运行足够久 -> 信道已改善, 允许重新自由探测 */
+            if (inst->rate_probe_fail_order != 0 && rec >= inst->rate_probe_fail_order &&
+                inst->consecutive_success >= SUCCESS_UPGRADE_THRESHOLD * 2) {
+                inst->rate_probe_fail_order = 0;
+                inst->rate_probe_ms = 0;
+                inst->rate_probe_block_until = 0;
+            }
             if (desired > rec) {
                 /* 升阶需连续成功累积防抖, 逐级上调(而非直接跳到 desired):
-                 * 逐级阻尼可避免因 SNR 估计偏乐观/物理层实现损而贸然跳至高阶造成
-                 * 解码失败->降阶振荡; 接收端自描述使每步升阶可靠。 */
-                if (inst->consecutive_success >= SUCCESS_UPGRADE_THRESHOLD) {
-                    rec = qam_order_upgrade(rec);
+                 * 逐级阻尼 + 探测惩罚可避免因 SNR 估计偏乐观/物理实现损而贸然跳至高阶
+                 * 造成解码失败->降阶振荡。 */
+                int target = qam_order_upgrade(rec);
+                /* 升阶目标 >= 最近失败阶 且仍在退避期内 -> 暂不升(抗 64<->16 振荡) */
+                int blocked = (inst->rate_probe_fail_order != 0 && target >= inst->rate_probe_fail_order &&
+                               (int32_t)(now - inst->rate_probe_block_until) < 0);
+                if (!blocked && inst->consecutive_success >= SUCCESS_UPGRADE_THRESHOLD) {
+                    rec = target;
                     if (rec > desired) rec = desired;
                     inst->consecutive_success = 0;
                 }
