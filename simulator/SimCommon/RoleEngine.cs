@@ -77,7 +77,7 @@ public abstract class RoleEngine : IDisposable
     private readonly FileRxState _fileRx = new();
     private byte[]? _fileTxPending;
     private readonly byte[] _fileRecvBuf = new byte[4096];
-    private volatile bool _fileRxSaved;
+    private int _fileRxSavedCount;
     private volatile string _fileRxSavedPath = "";
     /// <summary>接收文件保存目录（默认可执行目录下 received/）。</summary>
     public string FileSaveDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "received");
@@ -242,10 +242,10 @@ public abstract class RoleEngine : IDisposable
             else break;
         }
 
-        // 完成：保存并校验
-        if (_fileRx.Complete && !_fileRxSaved)
+        // 完成: 每个已完成的传输保存并校验一次(支持连续多文件)
+        if (_fileRx.CompletedCount > _fileRxSavedCount)
         {
-            _fileRxSaved = true;
+            _fileRxSavedCount = _fileRx.CompletedCount;
             CountReceivedApp();
             try
             {
@@ -272,7 +272,7 @@ public abstract class RoleEngine : IDisposable
     public FileTransferSnapshot GetFileSnapshot() => new(
         _fileTx.Active, _fileTx.Name, _fileTx.FileLength, _fileTx.PayloadSent,
         _fileRx.Active, _fileRx.Name, _fileRx.FileLength, _fileRx.Received,
-        _fileRx.Complete, _fileRx.Verified, _fileRxSavedPath);
+        _fileRx.Complete, _fileRx.Verified, _fileRxSavedPath, _fileRx.CompletedCount);
 
     /// <summary>获取遥测快照（GUI 线程调用）。</summary>
     public RoleSnapshot GetSnapshot()

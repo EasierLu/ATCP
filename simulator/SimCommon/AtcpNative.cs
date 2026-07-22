@@ -163,6 +163,7 @@ public enum AtcpState
     Connected = 2,
     Disconnecting = 3,
     Disconnected = 4,
+    Reconnecting = 5,
 }
 
 /// <summary>状态/错误码 (对应 atcp_status_t)</summary>

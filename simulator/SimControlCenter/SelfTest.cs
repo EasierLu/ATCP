@@ -129,4 +129,156 @@ public static class SelfTest
             Log("=== FileTest 结束 ===");
         }
     }
+
+    /// <summary>稳定性诊断(稍长时间)：重传率/重连/连续文件/重连恢复。命令行：--diagtest</summary>
+    public static void RunDiag()
+    {
+        string dir = AppContext.BaseDirectory;
+        string logPath = Path.Combine(dir, "diag.log");
+        using var sw = new StreamWriter(logPath, false) { AutoFlush = true };
+        void Log(string m) { lock (sw) sw.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {m}"); }
+
+        Log("=== DIAG: 稳定性诊断 ===");
+        DiagLink(Log, "perfect(信道关闭)", chEnabled: false, snr: 0, seconds: 15);
+        DiagLink(Log, "AWGN-30dB", chEnabled: true, snr: 30, seconds: 15);
+        DiagFileSeq(Log, "AWGN-30dB", chEnabled: true, snr: 30, count: 3, size: 16384);
+        DiagFileSeq(Log, "AWGN-30dB-大文件128K", chEnabled: true, snr: 30, count: 1, size: 131072);
+        DiagStress(Log, "AWGN-30dB", snr: 30, seconds: 45);
+        DiagReconnect(Log);
+        Log("=== DIAG 结束 ===");
+    }
+
+    private static bool WaitConnected(LoopbackSimulator sim, int ms)
+    {
+        int w = 0;
+        while (w < ms)
+        {
+            Thread.Sleep(100); w += 100;
+            if (sim.Error != null) return false;
+            if (sim.Ready && sim.Lower?.GetSnapshot() is { State: AtcpState.Connected }
+                          && sim.Upper?.GetSnapshot() is { State: AtcpState.Connected }) return true;
+        }
+        return false;
+    }
+
+    private static void DiagLink(Action<string> Log, string label, bool chEnabled, double snr, int seconds)
+    {
+        var ch = new ChannelConfig { Enabled = chEnabled, AwgnEnabled = chEnabled, SnrDb = snr };
+        var sim = new LoopbackSimulator(ch, RoleMode.Prbs, AtcpConfig.Default());
+        try
+        {
+            sim.Start();
+            if (!WaitConnected(sim, 10000)) { Log($"[{label}] 未建链 (err={sim.Error})"); return; }
+            int minQ = 9999, maxQ = 0;
+            long t0 = Environment.TickCount64;
+            while (Environment.TickCount64 - t0 < seconds * 1000)
+            {
+                Thread.Sleep(200);
+                var u = sim.Upper?.GetSnapshot();
+                if (u.HasValue) { int q = u.Value.Stats.QamOrderCurrent; if (q > 0) { minQ = Math.Min(minQ, q); maxQ = Math.Max(maxQ, q); } }
+            }
+            var up = sim.Upper!.GetSnapshot(); var lo = sim.Lower!.GetSnapshot();
+            long sent = up.Stats.FramesSent, retx = up.Stats.RetransmitCount;
+            double rate = sent > 0 ? (double)retx / sent : 0;
+            Log($"[{label}] U发帧={sent} U重传={retx} 重传率={rate:P2} | L收帧={lo.Stats.FramesReceived} " +
+                $"重连 U={up.Stats.ReconnectCount} L={lo.Stats.ReconnectCount} | U.QAM=[{minQ}..{maxQ}] 库SNR L={lo.Stats.SnrDb:F1}dB " +
+                $"| 交付BER={lo.Prbs.DeliveredBer:E1}");
+        }
+        catch (Exception ex) { Log($"[{label}] 异常: {ex.Message}"); }
+        finally { sim.Stop(); }
+    }
+
+    private static void DiagFileSeq(Action<string> Log, string label, bool chEnabled, double snr, int count, int size)
+    {
+        var ch = new ChannelConfig { Enabled = chEnabled, AwgnEnabled = chEnabled, SnrDb = snr };
+        var sim = new LoopbackSimulator(ch, RoleMode.File, AtcpConfig.Default());
+        try
+        {
+            sim.Start();
+            if (!WaitConnected(sim, 10000)) { Log($"[file {label}] 未建链"); return; }
+            for (int k = 0; k < count; k++)
+            {
+                var data = new byte[size];
+                for (int i = 0; i < size; i++) data[i] = (byte)(i * (k + 3) + k * 5 + 1);
+                sim.Upper!.SendFile(data, $"seq{k}.bin");
+                bool done = false;
+                long t0 = Environment.TickCount64;
+                while (Environment.TickCount64 - t0 < 40000)
+                {
+                    Thread.Sleep(100);
+                    if (sim.Lower!.GetFileSnapshot().RxCompletedCount >= k + 1) { done = true; break; }
+                }
+                var f = sim.Lower!.GetFileSnapshot();
+                var us = sim.Upper!.GetSnapshot();
+                Log($"[file {label} #{k}] {(done ? "完成" : "超时")} 已完成数={f.RxCompletedCount} name={f.RxName} " +
+                    $"{f.RxTotal}字节 完整性={(f.RxVerified ? "一致✓" : "不一致✗")} | U发帧累计={us.Stats.FramesSent} " +
+                    $"U重传累计={us.Stats.RetransmitCount} U.QAM={us.Stats.QamOrderCurrent} 重连 U={us.Stats.ReconnectCount}");
+            }
+        }
+        catch (Exception ex) { Log($"[file {label}] 异常: {ex.Message}"); }
+        finally { sim.Stop(); }
+    }
+
+    private static void DiagStress(Action<string> Log, string label, double snr, int seconds)
+    {
+        var ch = new ChannelConfig { Enabled = true, AwgnEnabled = true, SnrDb = snr };
+        var sim = new LoopbackSimulator(ch, RoleMode.Stress, AtcpConfig.Default());
+        try
+        {
+            sim.Start();
+            if (!WaitConnected(sim, 10000)) { Log($"[stress {label}] 未建链"); return; }
+            long t0 = Environment.TickCount64;
+            long prevRx = 0; int stalls = 0;
+            while (Environment.TickCount64 - t0 < seconds * 1000)
+            {
+                Thread.Sleep(5000);
+                var u = sim.Upper!.GetSnapshot(); var l = sim.Lower!.GetSnapshot();
+                long rx = u.Stats.FramesReceived + l.Stats.FramesReceived;
+                long retx = u.Stats.RetransmitCount + l.Stats.RetransmitCount;
+                long reconn = u.Stats.ReconnectCount + l.Stats.ReconnectCount;
+                bool flowing = rx > prevRx; if (!flowing) stalls++;
+                Log($"[stress {label}] +{(Environment.TickCount64 - t0) / 1000}s 收帧={rx} 重传={retx} 重连={reconn} " +
+                    $"U.state={u.State} L.state={l.State} 数据流动={(flowing ? "是" : "否")}");
+                prevRx = rx;
+            }
+            var uf = sim.Upper!.GetSnapshot(); var lf = sim.Lower!.GetSnapshot();
+            long fsent = uf.Stats.FramesSent + lf.Stats.FramesSent;
+            long fretx = uf.Stats.RetransmitCount + lf.Stats.RetransmitCount;
+            Log($"[stress {label}] 汇总({seconds}s): 发帧={fsent} 重传={fretx} 重传率={(fsent > 0 ? (double)fretx / fsent : 0):P2} " +
+                $"重连={uf.Stats.ReconnectCount + lf.Stats.ReconnectCount} 停滞采样={stalls}");
+        }
+        catch (Exception ex) { Log($"[stress {label}] 异常: {ex.Message}"); }
+        finally { sim.Stop(); }
+    }
+
+    private static void DiagReconnect(Action<string> Log)
+    {
+        var ch = new ChannelConfig { Enabled = true, AwgnEnabled = true, SnrDb = 40 };
+        var sim = new LoopbackSimulator(ch, RoleMode.Stress, AtcpConfig.Default());
+        try
+        {
+            sim.Start();
+            if (!WaitConnected(sim, 10000)) { Log("[reconnect] 未建链"); return; }
+            Thread.Sleep(5000);
+            long f1 = (sim.Lower?.GetSnapshot().Stats.FramesReceived ?? 0) + (sim.Upper?.GetSnapshot().Stats.FramesReceived ?? 0);
+            Log($"[reconnect] 阶段1(40dB,5s): 总收帧={f1} 重连 U={sim.Upper?.GetSnapshot().Stats.ReconnectCount} L={sim.Lower?.GetSnapshot().Stats.ReconnectCount}");
+
+            // 制造链路完全中断(blackout, 与 C 端 test_link_robustness 断链场景一致) 12s
+            sim.Channel.Blackout = true;
+            Thread.Sleep(12000);
+            Log($"[reconnect] 阶段2(blackout,12s): U.state={sim.Upper?.GetSnapshot().State} L.state={sim.Lower?.GetSnapshot().State} " +
+                $"重连 U={sim.Upper?.GetSnapshot().Stats.ReconnectCount} L={sim.Lower?.GetSnapshot().Stats.ReconnectCount}");
+            long f2 = (sim.Lower?.GetSnapshot().Stats.FramesReceived ?? 0) + (sim.Upper?.GetSnapshot().Stats.FramesReceived ?? 0);
+
+            // 恢复链路 20s, 看是否重建链且数据恢复
+            sim.Channel.Blackout = false;
+            Thread.Sleep(20000);
+            var us = sim.Upper!.GetSnapshot(); var ls = sim.Lower!.GetSnapshot();
+            long f3 = us.Stats.FramesReceived + ls.Stats.FramesReceived;
+            Log($"[reconnect] 阶段3(恢复,20s): U.state={us.State} L.state={ls.State} 总收帧={f3}(中断时={f2}) " +
+                $"重连 U={us.Stats.ReconnectCount} L={ls.Stats.ReconnectCount} | 数据是否恢复={(f3 > f2 + 5 ? "是✓" : "否✗")}");
+        }
+        catch (Exception ex) { Log($"[reconnect] 异常: {ex.Message}"); }
+        finally { sim.Stop(); }
+    }
 }

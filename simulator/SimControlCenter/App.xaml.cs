@@ -29,6 +29,15 @@ public partial class App : Application
             return;
         }
 
+        // 无头稳定性诊断(稍长)：重传率/重连/连续文件/重连恢复。
+        if (e.Args.Contains("--diagtest"))
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Task.Run(() => SelfTest.RunDiag())
+                .ContinueWith(_ => Dispatcher.Invoke(() => Shutdown(0)));
+            return;
+        }
+
         new MainWindow().Show();
     }
 }

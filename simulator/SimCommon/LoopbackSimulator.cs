@@ -50,6 +50,11 @@ public sealed class LoopbackSimulator : IDisposable
     {
         Channel = new InMemoryChannel(channel);
         _config = config;
+        // 仿真链路可恢复：加快断链检测与重连收敛, 避免指数退避膨胀导致恢复缓慢/停滞。
+        if (_config.HeartbeatTimeoutMs <= 0 || _config.HeartbeatTimeoutMs > 4000) _config.HeartbeatTimeoutMs = 4000;
+        if (_config.HeartbeatIntervalMs <= 0 || _config.HeartbeatIntervalMs > 1000) _config.HeartbeatIntervalMs = 1000;
+        _config.ReconnectBackoffMs = 500;
+        _config.ReconnectMaxAttempts = 1000;   // 仿真中持续重试直至信道恢复
         _mode = mode;
         _prbsOrder = prbsOrder;
         _prbsPayload = prbsPayload;

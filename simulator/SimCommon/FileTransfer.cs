@@ -19,7 +19,7 @@ namespace SimCommon;
 public readonly record struct FileTransferSnapshot(
     bool TxActive, string TxName, long TxTotal, long TxSent,
     bool RxActive, string RxName, long RxTotal, long RxReceived,
-    bool RxComplete, bool RxVerified, string RxSavedPath);
+    bool RxComplete, bool RxVerified, string RxSavedPath, int RxCompletedCount);
 
 /// <summary>发送端文件流：将头部+文件拼为字节流并按块产出。</summary>
 public sealed class FileTxState
@@ -68,7 +68,8 @@ public sealed class FileTxState
     { b[o] = (byte)(v >> 8); b[o + 1] = (byte)v; }
 }
 
-/// <summary>接收端文件重组：累积字节流、解析头部、收满后 SHA-256 校验。</summary>
+/// <summary>接收端文件重组：累积字节流、解析头部、收满后 SHA-256 校验。
+/// 支持连续多次传输：完成后从缓冲区消费本次字节, 自动准备接收下一个文件。</summary>
 public sealed class FileRxState
 {
     private byte[] _buf = new byte[8192];
@@ -79,60 +80,86 @@ public sealed class FileRxState
     private int _headerTotal;
     private byte[] _sha = Array.Empty<byte>();
 
+    /// <summary>当前是否有一个正在接收中的传输(头部已解析、尚未收满)。</summary>
     public bool Active { get; private set; }
+    /// <summary>最近一次传输是否已完成(持续至下一个传输开始)。</summary>
     public bool Complete { get; private set; }
     public bool Verified { get; private set; }
     public string Name { get; private set; } = "";
-    public long FileLength => _fileLen;
+    public long FileLength { get; private set; }
     public long Received { get; private set; }
-    /// <summary>收满后的净荷（校验完成后有效）。</summary>
+    /// <summary>最近完成的净荷(校验完成后有效)。</summary>
     public byte[]? Payload { get; private set; }
+    /// <summary>已完成的传输个数(递增; 用于上层对每个文件只保存/计数一次)。</summary>
+    public int CompletedCount { get; private set; }
 
     public void Reset()
     {
         _len = 0; _headerParsed = false; _fileLen = 0; _nameLen = 0; _headerTotal = 0;
         _sha = Array.Empty<byte>(); Active = false; Complete = false; Verified = false;
-        Name = ""; Received = 0; Payload = null;
+        Name = ""; FileLength = 0; Received = 0; Payload = null; CompletedCount = 0;
     }
 
-    /// <summary>喂入本次交付的字节，尝试推进解析/重组。</summary>
+    /// <summary>输入本次交付的字节，推进解析与重组(可处理连续多文件)。</summary>
     public void Feed(byte[] data, int n)
     {
-        if (Complete || n <= 0) return;
+        if (n <= 0) return;
         EnsureCapacity(_len + n);
         Array.Copy(data, 0, _buf, _len, n);
         _len += n;
-        Active = true;
-        TryAdvance();
+        Process();
     }
 
-    private void TryAdvance()
+    private void Process()
     {
-        if (!_headerParsed)
+        // 循环：可能缓冲区内已含多个完整文件(发送方背靠背发送时)
+        while (true)
         {
-            if (_len < 10) return;
-            if (_buf[0] != 'A' || _buf[1] != 'F' || _buf[2] != 'T' || _buf[3] != '1')
-                return; // 头部未对齐/无效，等待更多字节（简化处理：不做重同步）
-            _fileLen = ReadU32(_buf, 4);
-            _nameLen = ReadU16(_buf, 8);
-            _headerTotal = 42 + _nameLen;
-            if (_len < _headerTotal) return;
-            _sha = new byte[32];
-            Array.Copy(_buf, 10, _sha, 0, 32);
-            Name = Encoding.UTF8.GetString(_buf, 42, _nameLen);
-            _headerParsed = true;
-        }
+            if (!_headerParsed)
+            {
+                if (_len < 10) { Received = 0; return; }
+                if (_buf[0] != 'A' || _buf[1] != 'F' || _buf[2] != 'T' || _buf[3] != '1')
+                    return; // 头部未对齐(可靠流不应发生); 等待更多字节
+                _fileLen = ReadU32(_buf, 4);
+                _nameLen = ReadU16(_buf, 8);
+                _headerTotal = 42 + _nameLen;
+                if (_len < _headerTotal) return;
+                _sha = new byte[32];
+                Array.Copy(_buf, 10, _sha, 0, 32);
+                Name = Encoding.UTF8.GetString(_buf, 42, _nameLen);
+                FileLength = _fileLen;
+                Received = 0;
+                _headerParsed = true;
+                Active = true;
+                Complete = false;   // 新传输开始, 清除上次完成标志
+                Verified = false;
+            }
 
-        Received = Math.Min(_fileLen, Math.Max(0, _len - _headerTotal));
-        if (_len - _headerTotal >= _fileLen)
-        {
+            long avail = _len - _headerTotal;
+            if (avail < _fileLen)
+            {
+                Received = Math.Max(0, avail);
+                return; // 需更多字节
+            }
+
+            // 收满: 校验 + 交付
             var payload = new byte[_fileLen];
             Array.Copy(_buf, _headerTotal, payload, 0, (int)_fileLen);
-            byte[] sha = SHA256.HashData(payload);
-            Verified = BytesEqual(sha, _sha);
+            Verified = BytesEqual(SHA256.HashData(payload), _sha);
             Payload = payload;
             Received = _fileLen;
             Complete = true;
+            Active = false;
+            CompletedCount++;
+
+            // 从缓冲区消费本次文件字节, 保留尾部(可能是下一文件的开头)
+            int consumed = _headerTotal + (int)_fileLen;
+            int rest = _len - consumed;
+            if (rest > 0) Array.Copy(_buf, consumed, _buf, 0, rest);
+            _len = rest;
+            _headerParsed = false;
+            // 继续循环: 若尾部已含下一个完整文件则直接处理; 否则下次 Feed 再推进
+            if (_len == 0) return;
         }
     }
 

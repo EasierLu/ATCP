@@ -55,8 +55,13 @@ static void init_bit_tables(void)
 /* ================================================================
  * 自适应调制 SNR 阈值
  * ================================================================ */
-#define SNR_THRESHOLD_QAM256  25.0f
-#define SNR_THRESHOLD_QAM64   18.0f
+/* 自适应调制 SNR 阈值
+ * 说明: 阈值已计入本实现的实现损(无 CFO/SFO 跟踪、单训练符号信道估计)带来的
+ * EVM 地板：即使标称 SNR 较高, 判决点处的有效 SNR 也更低。若按理论阈值(64需~18dB、
+ * 256需~25dB)选阶, 会在 30dB 左右就贸然上 64/256QAM 而大量误码->重传。故加大实现
+ * 余量: 30dB 附近稳定在 16QAM(几乎零重传), 仅很干净时才升至 64/256。 */
+#define SNR_THRESHOLD_QAM256  40.0f
+#define SNR_THRESHOLD_QAM64   30.0f
 #define SNR_THRESHOLD_QAM16   12.0f
 #define SNR_THRESHOLD_QPSK     6.0f
 
@@ -445,6 +450,23 @@ static void inst_process_received_frame(atcp_instance_t *inst,
 {
     switch (header->type) {
     case ATCP_FRAME_HANDSHAKE: {
+        /* 对端在本端已 CONNECTED 后又发来握手帧 ⟹ 对端已重启/重连(其握手 seq 归零)。
+         * 必须重新进入握手以对称重连——否则下面的停等ARQ去重会把重连 Phase1(seq=0)
+         * 误判为重复帧而丢弃, 导致"发起方重连、接受方仍 CONNECTED → 握手无法收敛 →
+         * 断链后不再收发数据"。用连接时长(>2s)与原握手的迟到重复帧区分(后者在建链后
+         * 数百毫秒内到达)。 */
+        if (inst->state == ATCP_STATE_CONNECTED &&
+            (uint32_t)(now - inst->connect_time_ms) > 2000) {
+            inst_reset_link_state(inst);   /* 复位 ARQ/心跳/握手步进(hs_rx_step=-1) */
+            inst->state = ATCP_STATE_CONNECTING;
+            inst->is_initiator = inst->was_initiator;
+            inst->current_qam_order = inst->config.qam_order;
+            inst->rx_recommended_order = inst->config.qam_order;
+            atcp_handshake_init(&inst->handshake, &inst->config);
+            if (inst->platform.get_time_ms)
+                inst->connecting_since = now;
+            /* 落到下面按新连接的 Phase1 处理本帧(hs_rx_step 已复位为 -1, 不会被去重) */
+        }
         /* 停等ARQ去重：seq(对端步进) <= 已处理 → 重复/过期帧，重发上次响应且不推进(幂等，抗衰落丢帧) */
         if ((int)header->seq <= inst->hs_rx_step) {
             if (inst->hs_tx_len > 0) {
@@ -806,7 +828,9 @@ atcp_status_t atcp_tick(atcp_instance_t *inst)
             return ATCP_ERR_TIMEOUT;
         }
         uint32_t backoff = (uint32_t)inst->config.reconnect_backoff_ms;
-        for (int i = 0; i < inst->reconnect_attempts && backoff < 60000; i++)
+        /* 退避封顶 8s: 避免长时断链后 reconnect_attempts 膨胀使退避长至数十秒,
+         * 导致信道恢复后重连迟迟不触发(表现为“重连后不再收发数据”)。 */
+        for (int i = 0; i < inst->reconnect_attempts && backoff < 8000; i++)
             backoff *= 2;
         if (now - inst->reconnect_timer >= backoff) {
             inst->reconnect_attempts++;

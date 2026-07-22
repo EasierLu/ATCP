@@ -33,6 +33,9 @@ public sealed class InMemoryChannel
     /// <summary>信道损伤配置（GUI 可实时修改，两方向共用一套参数）。</summary>
     public ChannelConfig Channel { get; }
 
+    /// <summary>链路完全中断（两方向丢弃所有采样，模拟拔线/严重断链）。用于验证自动重连。</summary>
+    public volatile bool Blackout;
+
     private readonly ChannelModel _downlink;   // U→L
     private readonly ChannelModel _uplink;     // L→U
 
@@ -99,6 +102,7 @@ public sealed class InMemoryChannel
     private void WriteDirection(float[] interleaved, int nSamples, ChannelModel model, SampleFifo fifo, bool downlink)
     {
         if (nSamples <= 0) return;
+        if (Blackout) return;   // 中断: 采样进入“虚空”, 不入 FIFO(对端收到静默 -> 心跳超时 -> 重连)
 
         // 差分解码：mono[i] = (L - R) / 2（与 diff_signal.c 一致；抵消共模噪声）
         var mono = new float[nSamples];
