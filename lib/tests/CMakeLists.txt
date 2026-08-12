@@ -19,6 +19,12 @@ set(TEST_SOURCES
     test_adaptive_rate
     test_arq_enhanced
     test_link_robustness
+    test_agc
+    test_diff_signal
+    test_cfo
+    test_sfo
+    test_heartbeat
+    test_handshake
 )
 
 foreach(test_name ${TEST_SOURCES})
