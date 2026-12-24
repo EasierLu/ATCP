@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 
@@ -6,6 +7,17 @@ namespace SimControlCenter;
 public partial class MonitorView : UserControl
 {
     public MonitorView() => InitializeComponent();
+
+    private void LayoutChanged(object sender, SizeChangedEventArgs e) =>
+        TrendArea.Height = Math.Clamp(e.NewSize.Height - 266, 110, 172);
+
+    internal void Clear()
+    {
+        Freeze.IsChecked = false;
+        Goodput.Coordinates = Snr.Coordinates = null;
+        Goodput.SetSeries();
+        Snr.SetSeries();
+    }
 
     internal void Refresh(MainViewModel vm)
     {

@@ -26,7 +26,9 @@ public sealed class TracePlot : FrameworkElement
     private static readonly Pen OutlinePen = new(Brushes.White, 1.2);
 
     private PlotSeries[] _series = [];
+    internal IReadOnlyList<PlotSeries> Series => _series;
     private DrawingGroup? _drawing;
+    private Size _drawSize;
     private Rect _plot;
     private double _lo, _hi, _dpi;
     private double _mouseX = double.NaN;
@@ -67,19 +69,14 @@ public sealed class TracePlot : FrameworkElement
         InvalidateVisual();
     }
 
-    protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
-    {
-        base.OnRenderSizeChanged(sizeInfo);
-        _drawing = null;
-    }
-
     protected override void OnRender(DrawingContext dc)
     {
         if (ActualWidth < 110 || ActualHeight < 60) return;
         double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        if (_drawing == null || _dpi != dpi)
+        if (_drawing == null || _dpi != dpi || _drawSize != RenderSize)
         {
             _dpi = dpi;
+            _drawSize = RenderSize;
             _drawing = new DrawingGroup();
             using var frame = _drawing.Open();
             DrawFrame(frame);

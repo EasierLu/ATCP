@@ -24,6 +24,11 @@ public static partial class SelfTest
         using var listener = new TextWriterTraceListener(errors);
         var bindingTrace = PresentationTraceSources.DataBindingSource;
         var level = bindingTrace.Switch.Level;
+        InspectorWindow monitorWindow = null!, channelWindow = null!;
+        MonitorView monitor = null!;
+        ChannelView channel = null!;
+        double[]? frozenTimes = null;
+        IReadOnlyList<PlotSeries>? frozenWave = null;
 
         void WaitFor(Func<bool> predicate, string step)
         {
@@ -65,7 +70,14 @@ public static partial class SelfTest
             }
             if (index == 3)
                 Check(window.SweepPage.Results.Columns.All(c => c.ActualWidth >= 70), "扫描表格列宽过小");
-            if (!capture || name == null) return;
+            if (name != null) Capture(root, name);
+        }
+
+        void Capture(FrameworkElement root, string name)
+        {
+            if (!capture) return;
+            root.UpdateLayout();
+            int width = (int)root.ActualWidth, height = (int)root.ActualHeight;
             string output = Path.Combine(dir, "ui-preview");
             Directory.CreateDirectory(output);
             var image = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
@@ -75,6 +87,8 @@ public static partial class SelfTest
             using var file = File.Create(Path.Combine(output, name + ".png"));
             encoder.Save(file);
         }
+
+        void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
         try
         {
@@ -92,6 +106,18 @@ public static partial class SelfTest
             {
                 bindingTrace.Listeners.Add(listener);
                 bindingTrace.Switch.Level = SourceLevels.Error;
+                // 使用真实 WPF 顶层窗口检查生命周期。窗口保持在屏幕外，不抢焦点、不显示任务栏图标。
+                Application.Current.Resources.Add(typeof(InspectorWindow), new Style(typeof(InspectorWindow))
+                {
+                    Setters =
+                    {
+                        new Setter(Window.ShowActivatedProperty, false),
+                        new Setter(Window.ShowInTaskbarProperty, false),
+                        new Setter(Window.LeftProperty, -30000d),
+                        new Setter(Window.TopProperty, -30000d),
+                        new Setter(UIElement.OpacityProperty, 0d)
+                    }
+                });
                 window = new MainWindow();
                 vm = (MainViewModel)window.DataContext;
                 for (int i = 0; i < window.MainTabs.Items.Count; i++)
@@ -100,6 +126,19 @@ public static partial class SelfTest
                     Layout(i, name: $"page-{i}");
                 }
                 Layout(0);
+                Click(window.PopMonitor);
+                Click(window.PopChannel);
+                monitorWindow = window.MonitorWindow!;
+                channelWindow = window.ChannelWindow!;
+                monitor = (MonitorView)monitorWindow.Page;
+                channel = (ChannelView)channelWindow.Page;
+                Check(monitorWindow.NeedsRefresh && channelWindow.NeedsRefresh &&
+                      monitor.DataContext == vm && channel.DataContext == vm && window.MainTabs.SelectedIndex == 0,
+                    "独立窗口未共享会话或切换了主界面");
+                channelWindow.ShowSettings.IsChecked = true;
+                channel.NoiseSlider.SetCurrentValue(Slider.ValueProperty, 41d);
+                Check(vm.SnrDb == 41 && window.ChannelPage.NoiseSlider.Value == 41, "独立窗口信噪比未同步");
+                channelWindow.ShowSettings.IsChecked = false;
                 vm.SaveDirectory = files;
                 Check(window.TransferPage.ChooseDown.IsEnabled && window.TransferPage.ChooseUp.IsEnabled &&
                       vm.RunSweepCommand.CanExecute(null), "未启动时应能直接收发并扫描");
@@ -116,9 +155,14 @@ public static partial class SelfTest
                     "草稿污染活动连接或允许中断文件");
                 vm.RevertProfileCommand.Execute(null);
             });
-            WaitFor(() => vm.IsConnected && vm.Transfers[0].CanPause && vm.Transfers[2].Percent > 0, "双向传输进入接收阶段");
+            WaitFor(() => vm.IsConnected && vm.Transfers[0].CanPause && vm.Transfers[2].Percent >= 25 &&
+                         monitor.Goodput.Coordinates?.Length > 1 && channel.DlWave.Series.Count > 0,
+                "停留在收发工作台，双向传输和两个独立窗口均有数据");
             dispatcher.Invoke(() =>
             {
+                monitor.Freeze.IsChecked = channel.Freeze.IsChecked = true;
+                frozenTimes = monitor.Goodput.Coordinates;
+                frozenWave = channel.DlWave.Series;
                 var active = vm.Transfers[0];
                 active.PauseCommand.Execute(null);
                 Check(active.PauseLabel == "继续", "文件未暂停");
@@ -134,6 +178,11 @@ public static partial class SelfTest
             WaitFor(() => !vm.HasActiveTransfers && vm.LastEcho.Contains("你好，MCU！"), "文本回显和文件传输完成");
             dispatcher.Invoke(() =>
             {
+                Layout(1);
+                Check(frozenTimes == monitor.Goodput.Coordinates && frozenWave == channel.DlWave.Series &&
+                      window.MonitorPage.Goodput.Coordinates!.Length > frozenTimes!.Length,
+                    "独立窗口冻结时仍在更新或冻结了主窗口");
+                Layout(0);
                 Check(vm.Transfers[0].Stage == TransferStage.Cancelled && vm.Transfers[1].Completed &&
                       vm.Transfers[2].Completed && File.ReadAllBytes(vm.Transfers[2].SavedPath).AsSpan().SequenceEqual(data),
                     "任务行结果未反映真实交付");
@@ -165,6 +214,8 @@ public static partial class SelfTest
             WaitFor(() => vm.RunNumber == 2 && vm.IsConnected && !vm.PendingProfile, "应用连接参数后重新建链");
             dispatcher.Invoke(() =>
             {
+                Check(!channel.Frozen && monitor.Freeze.IsChecked == false && channel.DlWave.Series != frozenWave,
+                    "重新建链后仍显示上次冻结的画面");
                 Layout(3);
                 vm.SweepStartDb = "40";
                 vm.SweepStopDb = "42";
@@ -205,10 +256,42 @@ public static partial class SelfTest
             {
                 vm.TrafficMode = RoleMode.Stress;
                 Layout(2);
+                window.WindowState = WindowState.Minimized;
+                frozenTimes = monitor.Goodput.Coordinates;
+                frozenWave = channel.DlWave.Series;
             });
-            WaitFor(() => vm.Metrics.Upper.Rate != "0.00 kbps" && vm.Metrics.UpperConnected, "双向监控有实时数据");
+            WaitFor(() => vm.Metrics.Upper.Rate != "0.00 kbps" && vm.Metrics.UpperConnected &&
+                         monitor.Goodput.Coordinates?.Length > frozenTimes!.Length + 5 && channel.DlWave.Series != frozenWave,
+                "主窗口最小化后，链路监控和信道频谱仍在刷新");
             dispatcher.Invoke(() =>
             {
+                Capture((FrameworkElement)monitorWindow.Content, "monitor-window");
+                Capture((FrameworkElement)channelWindow.Content, "channel-window");
+                channelWindow.ShowSettings.IsChecked = true;
+                Capture((FrameworkElement)channelWindow.Content, "channel-settings");
+                channelWindow.ShowSettings.IsChecked = false;
+                channelWindow.Width = channelWindow.MinWidth;
+                channelWindow.Height = channelWindow.MinHeight;
+                monitorWindow.Width = monitorWindow.MinWidth;
+                monitorWindow.Height = monitorWindow.MinHeight;
+                dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                Capture((FrameworkElement)channelWindow.Content, "compact-channel-window");
+                Capture((FrameworkElement)monitorWindow.Content, "compact-monitor-window");
+                Check(channel.DlWave.ActualWidth > 190 && channel.UlSpectrum.ActualHeight >= 60 &&
+                      monitor.Goodput.ActualWidth > 260, "独立窗口缩小时图表不可读");
+                monitorWindow.WindowState = WindowState.Minimized;
+                Click(window.PopMonitor);
+                Check(monitorWindow == window.MonitorWindow && monitorWindow.NeedsRefresh, "未复用已最小化的监控窗口");
+                channelWindow.Close();
+                Check(window.ChannelWindow == null && vm.IsConnected && monitorWindow.NeedsRefresh, "关闭频谱影响其他窗口或会话");
+                Click(window.PopChannel);
+                Check(window.ChannelWindow != channelWindow && window.ChannelWindow!.IsVisible, "无法重新打开频谱窗口");
+                window.WindowState = WindowState.Normal;
+                window.RefreshPlots(includeInspectors: true);
+                var extra = (ChannelView)window.ChannelWindow.Page;
+                Check(extra.DlWave.Series[0].Data.SequenceEqual(window.ChannelPage.DlWave.Series[0].Data) &&
+                      extra.UlSpectrum.Series[0].Data.SequenceEqual(window.ChannelPage.UlSpectrum.Series[0].Data),
+                    "主界面与弹窗没有使用同一帧信号");
                 Layout(2, name: "channel");
                 Layout(1, name: "monitor");
                 vm.BlackoutCommand.Execute(null);
@@ -221,6 +304,8 @@ public static partial class SelfTest
             {
                 Check(!vm.IsConnected && !vm.Metrics.UpperConnected && !vm.Metrics.LowerConnected,
                     "停止后仍显示已连接");
+                window.Close();
+                Check(window.MonitorWindow == null && window.ChannelWindow == null, "主窗口关闭后独立窗口仍在运行");
                 Check(errors.GetStringBuilder().Length == 0, "WPF 数据绑定错误\n" + errors);
             });
             return true;
@@ -231,6 +316,7 @@ public static partial class SelfTest
             dispatcher.Invoke(() =>
             {
                 if (window != null) { vm?.Shutdown(); vm?.UpdateTransfers(); window.Close(); }
+                Application.Current.Resources.Remove(typeof(InspectorWindow));
                 bindingTrace.Listeners.Remove(listener);
                 bindingTrace.Switch.Level = level;
             });

@@ -9,8 +9,11 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm = new();
     private readonly DispatcherTimer _timer;
+    private readonly SpectrumFrame _downlink = new(), _uplink = new();
     private string? _lastLog;
     private int _lastRun;
+    internal InspectorWindow? MonitorWindow { get; private set; }
+    internal InspectorWindow? ChannelWindow { get; private set; }
 
     public MainWindow()
     {
@@ -24,7 +27,13 @@ public partial class MainWindow : Window
         {
             if (_vm.HasActiveTransfers && !_vm.IsStopping) e.Cancel = !ConfirmStop();
         };
-        Closed += (_, _) => { _timer.Stop(); _vm.Shutdown(); };
+        Closed += (_, _) =>
+        {
+            _timer.Stop();
+            MonitorWindow?.Close();
+            ChannelWindow?.Close();
+            _vm.Shutdown();
+        };
     }
 
     private bool ConfirmStop() => MessageBox.Show(this,
@@ -39,19 +48,52 @@ public partial class MainWindow : Window
         {
             _lastRun = _vm.RunNumber;
             ChannelPage.Clear();
+            MonitorPage.Clear();
+            (ChannelWindow?.Page as ChannelView)?.Clear();
+            (MonitorWindow?.Page as MonitorView)?.Clear();
         }
-        if (_vm.IsRunning && !_vm.IsStopping) RefreshPlots();
+        if (_vm.IsRunning && !_vm.IsStopping) RefreshPlots(includeInspectors: true);
         if (LogPanel.Visibility == Visibility.Visible && _vm.FollowLog && LogList.Items.Count > 0 &&
             _lastLog != LogList.Items[^1] as string)
             ScrollLog();
     }
 
-    internal void RefreshPlots()
+    internal void RefreshPlots(bool includeInspectors = false)
     {
-        // 未显示的波形和频谱无需反复复制采样、计算 FFT 或触发重绘。
-        if (MainTabs.SelectedItem == MonitorPage.Parent) MonitorPage.Refresh(_vm);
-        if (MainTabs.SelectedItem == ChannelPage.Parent) ChannelPage.Refresh(_vm);
-        if (MainTabs.SelectedItem == SweepPage.Parent) SweepPage.Refresh(_vm);
+        bool main = WindowState != WindowState.Minimized;
+        if (main && MainTabs.SelectedItem == MonitorPage.Parent) MonitorPage.Refresh(_vm);
+        if (main && MainTabs.SelectedItem == SweepPage.Parent) SweepPage.Refresh(_vm);
+        if (includeInspectors && MonitorWindow is { NeedsRefresh: true, Page: MonitorView monitor })
+            monitor.Refresh(_vm);
+
+        // 主窗口最小化时，独立窗口继续采样。两处都不看频谱时不需要计算 FFT。
+        if (!_vm.IsRunning || _vm.IsStopping) return;
+        bool inline = main && MainTabs.SelectedItem == ChannelPage.Parent && !ChannelPage.Frozen;
+        var channel = includeInspectors && ChannelWindow is { NeedsRefresh: true } ?
+            ChannelWindow.Page as ChannelView : null;
+        if (!inline && channel is not { Frozen: false }) return;
+        _downlink.Capture(_vm, true);
+        _uplink.Capture(_vm, false);
+        if (inline) ChannelPage.Refresh(_vm.ActiveRate, _downlink, _uplink);
+        if (channel is { Frozen: false }) channel.Refresh(_vm.ActiveRate, _downlink, _uplink);
+    }
+
+    private void OpenMonitor(object sender, RoutedEventArgs e)
+    {
+        if (MonitorWindow != null) { InspectorWindow.BringForward(MonitorWindow); return; }
+        var view = new MonitorView();
+        MonitorWindow = new InspectorWindow(this, view, "链路监控");
+        MonitorWindow.Closed += (_, _) => MonitorWindow = null;
+        MonitorWindow.Show();
+        view.Refresh(_vm);
+    }
+
+    private void OpenChannel(object sender, RoutedEventArgs e)
+    {
+        if (ChannelWindow != null) { InspectorWindow.BringForward(ChannelWindow); return; }
+        ChannelWindow = new InspectorWindow(this, new ChannelView(), "信道与频谱");
+        ChannelWindow.Closed += (_, _) => ChannelWindow = null;
+        ChannelWindow.Show();
     }
 
     private void TabChanged(object sender, SelectionChangedEventArgs e)
@@ -63,10 +105,14 @@ public partial class MainWindow : Window
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
-        if (e.Key == Key.L && Keyboard.Modifiers == ModifierKeys.Control)
+        if (Keyboard.Modifiers == ModifierKeys.Control)
         {
-            ToggleLog(this, e);
-            e.Handled = true;
+            switch (e.Key)
+            {
+                case Key.L: ToggleLog(this, e); e.Handled = true; break;
+                case Key.D2: OpenMonitor(this, e); e.Handled = true; break;
+                case Key.D3: OpenChannel(this, e); e.Handled = true; break;
+            }
         }
         base.OnPreviewKeyDown(e);
     }

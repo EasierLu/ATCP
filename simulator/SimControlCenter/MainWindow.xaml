@@ -6,6 +6,26 @@
         WindowStartupLocation="CenterScreen" FontFamily="{StaticResource UiFont}" FontSize="13"
         Background="{StaticResource Canvas}" Foreground="{StaticResource Ink}"
         UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+    <Window.Resources>
+        <Style x:Key="PopOut" TargetType="Button" BasedOn="{StaticResource Subtle}">
+            <Setter Property="Width" Value="28"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="3,0,-9,0"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <Path Data="M 7,2 H 1 V 14 H 13 V 8 M 9,1 H 14 V 6 M 14,1 L 6,9"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{StaticResource Blue}"/></Trigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
     <Window.InputBindings>
         <KeyBinding Key="F5" Command="{Binding StartCommand}"/>
         <KeyBinding Key="F5" Modifiers="Shift" Command="{Binding StopCommand}"/>
@@ -139,8 +159,26 @@
         <Grid>
             <TabControl x:Name="MainTabs" SelectionChanged="TabChanged">
                 <TabItem Header="收发工作台" Tag="&#xE8AB;"><local:TransferView x:Name="TransferPage"/></TabItem>
-                <TabItem Header="链路监控" Tag="&#xE9D9;"><local:MonitorView x:Name="MonitorPage"/></TabItem>
-                <TabItem Header="信道与频谱" Tag="&#xE9D2;"><local:ChannelView x:Name="ChannelPage"/></TabItem>
+                <TabItem Tag="&#xE9D9;" AutomationProperties.Name="链路监控">
+                    <TabItem.Header>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="链路监控" VerticalAlignment="Center"/>
+                            <Button x:Name="PopMonitor" Style="{StaticResource PopOut}" Click="OpenMonitor"
+                                    ToolTip="在独立窗口打开链路监控  Ctrl + 2" AutomationProperties.Name="独立打开链路监控"/>
+                        </StackPanel>
+                    </TabItem.Header>
+                    <local:MonitorView x:Name="MonitorPage"/>
+                </TabItem>
+                <TabItem Tag="&#xE9D2;" AutomationProperties.Name="信道与频谱">
+                    <TabItem.Header>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="信道与频谱" VerticalAlignment="Center"/>
+                            <Button x:Name="PopChannel" Style="{StaticResource PopOut}" Click="OpenChannel"
+                                    ToolTip="在独立窗口打开信道与频谱  Ctrl + 3" AutomationProperties.Name="独立打开信道与频谱"/>
+                        </StackPanel>
+                    </TabItem.Header>
+                    <local:ChannelView x:Name="ChannelPage"/>
+                </TabItem>
                 <TabItem Header="性能测试" Tag="&#xE9F9;"><local:SweepView x:Name="SweepPage"/></TabItem>
                 <TabItem Header="连接设置" Tag="&#xE713;"><local:ProfileView/></TabItem>
             </TabControl>

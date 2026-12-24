@@ -57,9 +57,10 @@
             <EventSetter Event="Click" Handler="PresetClicked"/>
         </Style>
     </UserControl.Resources>
-    <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="322"/><ColumnDefinition Width="13"/><ColumnDefinition/></Grid.ColumnDefinitions>
-        <Border Style="{StaticResource Card}" Padding="2">
+    <Grid SizeChanged="LayoutChanged">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Border x:Name="Controls" Style="{StaticResource Card}" Padding="2" Width="322" Panel.ZIndex="1"
+                HorizontalAlignment="Left" Margin="0,0,13,0">
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Margin="12,12,11,16" IsEnabled="{Binding CanControlChannel}">
                     <DockPanel>
@@ -169,8 +170,8 @@
                 </StackPanel>
             </ScrollViewer>
         </Border>
-        <ScrollViewer Grid.Column="2" x:Name="Page" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <Grid Height="{Binding ViewportHeight, ElementName=Page}" MinHeight="416">
+        <ScrollViewer Grid.Column="1" x:Name="Page" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <Grid Height="{Binding ViewportHeight, ElementName=Page}" MinHeight="368">
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
                 <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="36"/></Grid.RowDefinitions>
                 <Border Grid.Column="0" Style="{StaticResource Card}" Padding="12">

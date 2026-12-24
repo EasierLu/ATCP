@@ -22,16 +22,18 @@
                     <UniformGrid Columns="3" Margin="0,15,0,12">
                         <StackPanel>
                             <TextBlock Text="{Binding Direction}" Style="{StaticResource Hint}" ToolTip="最近约 0.5 秒应用层收取的比特率"/>
-                            <TextBlock Text="{Binding Rate}" FontWeight="SemiBold" FontSize="19" Margin="0,3,0,0">
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock">
-                                        <Setter Property="Foreground" Value="{StaticResource Blue}"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding IsUpper}" Value="True"><Setter Property="Foreground" Value="{StaticResource Teal}"/></DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
+                            <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left" Margin="0,3,9,0">
+                                <TextBlock Text="{Binding Rate}" FontWeight="SemiBold" FontSize="19">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{StaticResource Blue}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsUpper}" Value="True"><Setter Property="Foreground" Value="{StaticResource Teal}"/></DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Viewbox>
                         </StackPanel>
                         <StackPanel ToolTip="{Binding SnrAverage}">
                             <TextBlock Text="接收 SNR" Style="{StaticResource Hint}"/>
@@ -99,7 +101,7 @@
             </Border>
         </DataTemplate>
     </UserControl.Resources>
-    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" SizeChanged="LayoutChanged">
         <StackPanel>
             <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
@@ -114,7 +116,7 @@
                         <TextBlock Text="●  PC → MCU  下行" Foreground="{StaticResource Blue}" VerticalAlignment="Center" Margin="0,0,18,0"/>
                         <TextBlock Text="●  MCU → PC  上行" Foreground="{StaticResource Teal}" VerticalAlignment="Center"/>
                     </DockPanel>
-                    <Grid Height="157">
+                    <Grid x:Name="TrendArea" Height="157">
                         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
                         <local:TracePlot x:Name="Goodput" Title="接收吞吐  /  kbps" XUnit="s" Unit="kbps"/>
                         <local:TracePlot x:Name="Snr" Grid.Column="2" Title="接收 SNR  /  dB" XUnit="s" Unit="dB"/>
