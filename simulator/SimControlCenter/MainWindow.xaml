@@ -158,7 +158,18 @@
         </Border>
         <Grid>
             <TabControl x:Name="MainTabs" SelectionChanged="TabChanged">
-                <TabItem Header="收发工作台" Tag="&#xE8AB;"><local:TransferView x:Name="TransferPage"/></TabItem>
+                <TabItem Tag="&#xE8AB;" AutomationProperties.Name="收发工作台">
+                    <TabItem.Header>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="收发工作台" VerticalAlignment="Center"/>
+                            <Border Background="#E5F0FF" CornerRadius="10" Margin="6,0,0,0" Padding="6,1"
+                                    Visibility="{Binding HasActiveTransfers, Converter={StaticResource Show}}" ToolTip="未完成的文件任务">
+                                <TextBlock Text="{Binding ActiveCount}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Blue}"/>
+                            </Border>
+                        </StackPanel>
+                    </TabItem.Header>
+                    <local:TransferView x:Name="TransferPage"/>
+                </TabItem>
                 <TabItem Tag="&#xE9D9;" AutomationProperties.Name="链路监控">
                     <TabItem.Header>
                         <StackPanel Orientation="Horizontal">

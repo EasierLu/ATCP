@@ -102,6 +102,14 @@
                                 <Setter Property="Background" Value="#EEF3F8"/>
                                 <Setter Property="TextElement.Foreground" Value="{StaticResource Muted}"/>
                                 <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Group}" Value="0">
+                                        <Setter Property="Background" Value="#E5F0FF"/>
+                                        <Setter Property="TextElement.Foreground" Value="{StaticResource Blue}"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Paused}" Value="True">
+                                        <Setter Property="Background" Value="#FFF1D7"/>
+                                        <Setter Property="TextElement.Foreground" Value="#885A0F"/>
+                                    </DataTrigger>
                                     <DataTrigger Binding="{Binding Completed}" Value="True">
                                         <Setter Property="Background" Value="#E2F6EF"/>
                                         <Setter Property="TextElement.Foreground" Value="#097057"/>
@@ -192,7 +200,8 @@
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                                 <Button Style="{StaticResource Subtle}" Command="{Binding OpenFolderCommand}" ToolTip="{Binding SaveDirectory}">
                                     <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE8B7;" Style="{StaticResource Icon}"/>
+                                        <Path Data="M0 2 H6 L8 4 H16 V14 H0 Z M0 6 H16" VerticalAlignment="Center"
+                                              Stroke="{StaticResource Muted}" StrokeThickness="1.35" StrokeLineJoin="Round" Margin="0,0,8,0"/>
                                         <TextBlock Text="打开接收目录" Margin="0,0,5,0"/>
                                         <TextBlock Text="{Binding FolderName}" MaxWidth="150" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Blue}"/>
                                     </StackPanel>
@@ -219,7 +228,7 @@
                         <TextBlock Text="暂无传输任务" HorizontalAlignment="Center" FontSize="14" FontWeight="SemiBold" Margin="0,9,0,4"/>
                         <TextBlock Text="将文件拖到上方任一方向。每个方向可排队 8 个文件，接收后自动校验 SHA-256。" Style="{StaticResource Hint}"/>
                     </StackPanel>
-                    <ListBox x:Name="FileList" Grid.Row="1" ItemsSource="{Binding Transfers}" Background="Transparent" BorderThickness="0"
+                    <ListBox x:Name="FileList" Grid.Row="1" ItemsSource="{Binding FileRows}" Background="Transparent" BorderThickness="0"
                              Visibility="{Binding HasTransfers, Converter={StaticResource Show}}" ItemTemplate="{StaticResource TaskRow}"
                              HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                              VirtualizingPanel.VirtualizationMode="Recycling">

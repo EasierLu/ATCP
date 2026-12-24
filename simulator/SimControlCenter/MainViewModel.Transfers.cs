@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Windows.Data;
 using Microsoft.Win32;
 using SimCommon;
 
@@ -10,12 +12,17 @@ namespace SimControlCenter;
 public sealed partial class MainViewModel
 {
     public ObservableCollection<TransferViewModel> Transfers { get; } = new();
+    public ICollectionView FileRows { get; }
+    internal event Action? FilesQueued;
+    private long _nextFileOrder;
     private string _saveDirectory = Path.Combine(AppContext.BaseDirectory, "received");
     private string _message = "", _lastEcho = "";
-    private int _active, _completed, _down, _up;
+    private int _active, _queued, _paused, _completed, _down, _up, _lastRowCount;
+    public int ActiveCount => _active;
     public bool HasActiveTransfers => _active > 0;
     public bool HasTransfers => Transfers.Count > 0;
-    public string QueueSummary => $"{_active} 进行中  ·  {_completed} 已校验";
+    public string QueueSummary => $"{_active - _queued - _paused} 进行中" +
+        (_paused == 0 ? "" : $"  ·  {_paused} 暂停") + $"  ·  {_queued} 排队  ·  {_completed} 已校验";
     public string DownlinkCount => _down == 0 ? "下行" : $"下行  ·  {_down} 个任务";
     public string UplinkCount => _up == 0 ? "上行" : $"上行  ·  {_up} 个任务";
     public string SaveDirectory
@@ -47,6 +54,14 @@ public sealed partial class MainViewModel
     public bool MessageTooLong => MessageLength > SimulatorOutbox.MaxTextBytes;
     private bool MessageValid => !string.IsNullOrWhiteSpace(Message) && !MessageTooLong;
     public string LastEcho { get => _lastEcho; private set => SetField(ref _lastEcho, value); }
+
+    private ICollectionView CreateFileRows()
+    {
+        var rows = new ListCollectionView(Transfers);
+        rows.SortDescriptions.Add(new(nameof(TransferViewModel.Group), ListSortDirection.Ascending));
+        rows.SortDescriptions.Add(new(nameof(TransferViewModel.Order), ListSortDirection.Ascending));
+        return rows;
+    }
 
     private void SendText()
     {
@@ -87,7 +102,7 @@ public sealed partial class MainViewModel
             }
             if (ticket != null)
             {
-                var item = new TransferViewModel(this, ticket, path, downlink);
+                var item = new TransferViewModel(this, ticket, path, downlink, ++_nextFileOrder);
                 Transfers.Insert(0, item);
                 added++;
                 EnqueueLog($"[文件] {item.Direction} 已排队  ·  {item.Name}");
@@ -105,6 +120,7 @@ public sealed partial class MainViewModel
             EnqueueLog($"[文件] 未加入 {failure}");
         }
         UpdateTransfers();
+        if (added > 0) FilesQueued?.Invoke();
         if (failure != null) Inform($"已加入 {added} 个，{paths.Count - added} 个未加入。{failure}", true);
         else if (added > 0) Inform($"{(downlink ? "PC → MCU" : "MCU → PC")}  ·  已加入 {added} 个文件，接收后自动校验并保存。");
         return added;
@@ -112,12 +128,20 @@ public sealed partial class MainViewModel
 
     internal void UpdateTransfers()
     {
-        int down = 0, up = 0, completed = 0;
-        foreach (var item in Transfers)
+        int down = 0, up = 0, completed = 0, paused = 0, downQueued = 0, upQueued = 0;
+        bool reorder = false;
+        // 从最早加入的任务开始计算两个方向各自的排队位置。仅在换组时重排视图。
+        for (int i = Transfers.Count - 1; i >= 0; i--)
         {
+            var item = Transfers[i];
             if (!item.Finished)
             {
+                int group = item.Group;
                 item.Refresh();
+                reorder |= group != item.Group;
+                if (item.Paused) paused++;
+                if (item.Stage == TransferStage.Queued)
+                    item.QueuePosition = item.Downlink ? ++downQueued : ++upQueued;
                 if (item.HasError) Inform($"{item.Name}  ·  {item.Detail}", true);
                 else if (item.Completed) Inform($"{item.Name}  ·  SHA-256 校验通过，已保存到 {item.SavedPath}");
             }
@@ -135,20 +159,25 @@ public sealed partial class MainViewModel
                 if (Transfers[i].Completed) completed--;
                 Transfers.RemoveAt(i);
             }
-        if (_down == down && _up == up && _completed == completed && _lastRowCount == Transfers.Count) return;
+        if (reorder) FileRows.Refresh();
+        int queued = downQueued + upQueued;
+        if (_down == down && _up == up && _queued == queued && _paused == paused &&
+            _completed == completed && _lastRowCount == Transfers.Count) return;
         _down = down;
         _up = up;
+        _queued = queued;
+        _paused = paused;
         _active = down + up;
         _completed = completed;
         _lastRowCount = Transfers.Count;
         OnPropertyChanged(nameof(DownlinkCount));
         OnPropertyChanged(nameof(UplinkCount));
         OnPropertyChanged(nameof(HasTransfers));
+        OnPropertyChanged(nameof(ActiveCount));
         OnPropertyChanged(nameof(HasActiveTransfers));
         OnPropertyChanged(nameof(QueueSummary));
         NotifyAvailability();
     }
-    private int _lastRowCount;
 
     private void ClearFinished()
     {

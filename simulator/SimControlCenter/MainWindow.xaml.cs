@@ -20,6 +20,12 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = _vm;
         _vm.ConfirmStop = ConfirmStop;
+        _vm.FilesQueued += () =>
+        {
+            MainTabs.SelectedIndex = 0;
+            var list = TransferPage.FileList;
+            if (list.Items.Count > 0) list.ScrollIntoView(list.Items[0]);
+        };
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _timer.Tick += OnTick;
         _timer.Start();

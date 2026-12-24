@@ -166,6 +166,18 @@ public static partial class SelfTest
                 var active = vm.Transfers[0];
                 active.PauseCommand.Execute(null);
                 Check(active.PauseLabel == "继续", "文件未暂停");
+                var list = window.TransferPage.FileList;
+                Check(list.Items[0] == vm.Transfers[2] && list.Items[1] == active &&
+                      list.Items[2] == vm.Transfers[1] && vm.Transfers[1].QueuePosition == 1,
+                    "传输中和暂停的任务应排在等待项之前");
+                Layout(1);
+                Check(vm.QueueFiles(true, [small]) == 1 && window.MainTabs.SelectedIndex == 0 &&
+                      vm.Transfers[0].QueuePosition == 2 && list.Items[3] == vm.Transfers[0],
+                    "从其他页追加任务未返回工作台，或排队次序错误");
+                vm.Transfers[0].CancelCommand.Execute(null);
+                vm.ClearFinishedCommand.Execute(null);
+                Check(vm.ActiveCount == 3 && list.Items.Count == 3 && list.Items[1] == active &&
+                      vm.Transfers[1].QueuePosition == 1, "取消排队项或清除记录影响了在途任务");
                 vm.Message = new string('测', 342);
                 Check(!vm.SendTextCommand.CanExecute(null), "未按 UTF-8 限制消息");
                 vm.Message = "你好，MCU！";
@@ -193,6 +205,8 @@ public static partial class SelfTest
             {
                 string a = vm.Transfers[0].SavedPath, b = vm.Transfers[2].SavedPath;
                 Check(a != b && File.ReadAllText(a) == File.ReadAllText(b), "重发覆盖了已有文件");
+                Check(window.TransferPage.FileList.Items[0] == vm.Transfers[0] && vm.ActiveCount == 0,
+                    "历史记录未按最近加入的任务倒序显示");
                 Layout(0, name: "receipts");
                 vm.LogSearch = "SHA-256";
                 Check(vm.VisibleLogs.Cast<string>().All(x => x.Contains("SHA-256")), "日志筛选异常");

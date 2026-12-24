@@ -117,6 +117,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     public MainViewModel()
     {
+        FileRows = CreateFileRows();
         VisibleLogs = CollectionViewSource.GetDefaultView(LogLines);
         VisibleLogs.Filter = x => ((string)x).Contains(LogSearch, StringComparison.OrdinalIgnoreCase);
         StartCommand = new(Start, () => !IsRunning && CanSubmit);

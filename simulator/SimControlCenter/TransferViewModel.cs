@@ -9,6 +9,8 @@ public sealed class TransferViewModel : ObservableObject
 {
     private readonly MainViewModel _owner;
     private readonly TransferTicket _ticket;
+    private readonly long _order;
+    private int _queuePosition;
     private readonly Stopwatch _elapsed = new();
     private TransferProgress _progress;
     private long _lastBytes, _lastMs;
@@ -20,6 +22,14 @@ public sealed class TransferViewModel : ObservableObject
     public string Direction => Downlink ? "PC → MCU" : "MCU → PC";
     public TransferStage Stage => _progress.Stage;
     public bool Finished => _progress.Finished;
+    public int Group => Finished ? 2 : Stage == TransferStage.Queued ? 1 : 0;
+    public long Order => Finished ? -_order : _order;
+    internal int QueuePosition
+    {
+        get => _queuePosition;
+        set { if (SetField(ref _queuePosition, value)) OnPropertyChanged(nameof(Detail)); }
+    }
+    public bool Paused => _progress.Paused;
     public bool Completed => Stage == TransferStage.Completed;
     public bool HasError => Stage is TransferStage.Failed or TransferStage.Interrupted;
     public bool CanPause => _progress.CanPause;
@@ -43,7 +53,7 @@ public sealed class TransferViewModel : ObservableObject
     public double Percent => Completed ? 100 : _progress.Total == 0 ? 0 :
         (Stage == TransferStage.Hashing ? _progress.Hashed : _progress.Received) * 100.0 / _progress.Total;
     public double SubmittedPercent => _progress.Total == 0 ? 0 : 100.0 * _progress.Submitted / _progress.Total;
-    public string PercentLabel => $"{Math.Floor(Percent)}%";
+    public string PercentLabel => Stage == TransferStage.Hashing ? $"摘要 {Math.Floor(Percent)}%" : $"{Math.Floor(Percent)}%";
 
     public string Detail
     {
@@ -53,7 +63,7 @@ public sealed class TransferViewModel : ObservableObject
             string size = FormatBytes(p.Total);
             if (p.Error.Length > 0) return p.Error;
             if (Completed) return $"{size}  ·  SHA-256 一致  ·  {Path.GetFileName(p.SavedPath)}";
-            if (Stage == TransferStage.Queued) return $"{size}  ·  等待连接或前一任务完成";
+            if (Stage == TransferStage.Queued) return $"{size}  ·  {(Downlink ? "下行" : "上行")}队列第 {QueuePosition} 个";
             if (Stage == TransferStage.Hashing) return $"正在计算 SHA-256  ·  {FormatBytes(p.Hashed)} / {size}";
             string line = $"已收 {FormatBytes(p.Received)} / {size}  ·  已提交 {FormatBytes(p.Submitted)}";
             if (!Finished && !p.Paused && _bytesPerSecond > 0)
@@ -71,23 +81,18 @@ public sealed class TransferViewModel : ObservableObject
     public RelayCommand RetryCommand { get; }
     public RelayCommand RevealCommand { get; }
 
-    internal TransferViewModel(MainViewModel owner, TransferTicket ticket, string path, bool downlink)
+    internal TransferViewModel(MainViewModel owner, TransferTicket ticket, string path, bool downlink, long order)
     {
         _owner = owner;
         _ticket = ticket;
+        _order = order;
         SourcePath = path;
         Downlink = downlink;
-        PauseCommand = new(() => { _ticket.SetPaused(!_progress.Paused); RefreshNow(); });
-        CancelCommand = new(() => { _ticket.Cancel(); RefreshNow(); });
+        PauseCommand = new(() => { _ticket.SetPaused(!_progress.Paused); _owner.UpdateTransfers(); });
+        CancelCommand = new(() => { _ticket.Cancel(); _owner.UpdateTransfers(); });
         RetryCommand = new(() => _owner.QueueFiles(Downlink, [SourcePath]), () => _owner.CanSubmit);
         RevealCommand = new(() => _owner.RevealFile(SavedPath));
         Refresh();
-    }
-
-    private void RefreshNow()
-    {
-        Refresh();
-        _owner.UpdateTransfers();
     }
 
     internal void Refresh()
