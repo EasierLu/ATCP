@@ -105,7 +105,7 @@ public sealed class PrbsTester
         _generator = new Prbs(order);
         Order = _generator.Order;
         PayloadBytes = Math.Max(16, payloadBytes);
-        _expected = new byte[PayloadBytes];
+        _expected = new byte[8192 - HeaderLen];
         _rx = new byte[HeaderLen + PayloadBytes];
     }
 
@@ -120,7 +120,7 @@ public sealed class PrbsTester
         frame[0] = Magic0;
         frame[1] = Magic1;
         BinaryPrimitives.WriteUInt32LittleEndian(frame[2..], _txSeq);
-        BinaryPrimitives.WriteUInt16LittleEndian(frame[6..], (ushort)PayloadBytes);
+        BinaryPrimitives.WriteUInt16LittleEndian(frame[6..], (ushort)(frame.Length - HeaderLen));
         GeneratePayload(_txSeq, frame[HeaderLen..]);
     }
 
@@ -138,9 +138,7 @@ public sealed class PrbsTester
     }
 
     // 引擎遇忙时保留待发帧，只有原生发送槽接受后才推进序号。
-    internal int FrameSize => HeaderLen + PayloadBytes;
-
-    internal void PrepareFrame(byte[] frame)
+    internal void PrepareFrame(Span<byte> frame)
     {
         lock (_lock) WriteFrame(frame);
     }
@@ -179,25 +177,39 @@ public sealed class PrbsTester
                     _rx.AsSpan(skip, _filled).CopyTo(_rx);
                 }
                 if (_filled != _rx.Length) continue;
-                uint seq = BinaryPrimitives.ReadUInt32LittleEndian(_rx.AsSpan(2));
-                GeneratePayload(seq, _expected);
-                for (int k = 0; k < PayloadBytes; k++)
-                    _bitErrors += BitOperations.PopCount((uint)(_rx[HeaderLen + k] ^ _expected[k]));
-                _bitsChecked += PayloadBytes * 8;
-                _framesReceived++;
-                // 在半个序号空间内判断先后，回绕、迟到和重复不会产生巨大的假缺口。
-                uint gap = unchecked(seq - _nextRx);
-                if (gap <= int.MaxValue)
-                {
-                    _seqGaps += gap;
-                    _nextRx = unchecked(seq + 1);
-                }
-                else _late++;
+                CheckPayload(BinaryPrimitives.ReadUInt32LittleEndian(_rx.AsSpan(2)), _rx.AsSpan(HeaderLen));
                 _filled = 0;
                 count++;
             }
             return count;
         }
+    }
+
+    // 在线调整净荷后，上一档长度的记录可能仍在路上。以实际收到的完整记录为准。
+    internal void AcceptRecord(uint seq, ReadOnlySpan<byte> payload)
+    {
+        lock (_lock)
+        {
+            _bytesReceived += HeaderLen + payload.Length;
+            CheckPayload(seq, payload);
+        }
+    }
+
+    private void CheckPayload(uint seq, ReadOnlySpan<byte> payload)
+    {
+        GeneratePayload(seq, _expected.AsSpan(0, payload.Length));
+        for (int k = 0; k < payload.Length; k++)
+            _bitErrors += BitOperations.PopCount((uint)(payload[k] ^ _expected[k]));
+        _bitsChecked += payload.Length * 8;
+        _framesReceived++;
+        // 在半个序号空间内判断先后，回绕、迟到和重复不会产生巨大的假缺口。
+        uint gap = unchecked(seq - _nextRx);
+        if (gap <= int.MaxValue)
+        {
+            _seqGaps += gap;
+            _nextRx = unchecked(seq + 1);
+        }
+        else _late++;
     }
 
     /// <summary>断线时丢弃旧会话的半帧，保留累计计数与序号。</summary>

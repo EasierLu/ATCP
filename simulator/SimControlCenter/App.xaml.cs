@@ -16,6 +16,7 @@ public partial class App : Application
         else if (e.Args.Contains("--uitest")) test = SelfTest.RunUiTest;
         else if (e.Args.Contains("--channeltest")) test = SelfTest.RunChannelTest;
         else if (e.Args.Contains("--filetest")) test = () => SelfTest.RunFileTest();
+        else if (e.Args.Contains("--livetest")) test = SelfTest.RunLiveTest;
         else if (e.Args.Contains("--diagtest")) test = () => { SelfTest.RunDiag(); return true; };
         if (test != null)
         {

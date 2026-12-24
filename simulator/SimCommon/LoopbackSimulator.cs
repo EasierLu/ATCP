@@ -23,8 +23,9 @@ public sealed class LoopbackSimulator : IDisposable
     public InMemoryChannel Channel { get; }
 
     private readonly AtcpConfig _config;
-    private readonly RoleMode _mode;
-    private readonly int _prbsOrder, _prbsPayload;
+    private readonly int _prbsOrder;
+    private sealed record Traffic(RoleMode Mode, int Payload);
+    private volatile Traffic _traffic;
     private readonly string _saveDir;
 
     private AtcpLib? _libUpper, _libLower;
@@ -39,7 +40,11 @@ public sealed class LoopbackSimulator : IDisposable
 
     /// <summary>连续时钟模式的固定偏差，下位机相对上位机，范围 ±200 ppm。</summary>
     public int ClockOffsetPpm { get; init; }
-    public int PrbsPayloadBytes => _prbsPayload;
+    public int PrbsPayloadBytes => _traffic.Payload;
+    public RoleMode Mode => _traffic.Mode;
+    public SimulatorOutbox Downlink { get; } = new(trackReceipts: true);
+    public SimulatorOutbox Uplink { get; } = new(trackReceipts: true);
+    public Action<TextReceipt>? TextReceived { get; init; }
     public int SampleRate => _config.SampleRate;
     public int CarrierCount => _config.SubHigh - _config.SubLow + 1;
 
@@ -65,14 +70,21 @@ public sealed class LoopbackSimulator : IDisposable
         if (_config.HeartbeatIntervalMs <= 0 || _config.HeartbeatIntervalMs > 1000) _config.HeartbeatIntervalMs = 1000;
         _config.ReconnectBackoffMs = 500;
         _config.ReconnectMaxAttempts = 1000;   // 仿真中持续重试直至信道恢复
-        _mode = mode;
         _prbsOrder = prbsOrder;
         if (prbsPayload > 8184) throw new ArgumentOutOfRangeException(nameof(prbsPayload));
-        _prbsPayload = Math.Max(16, prbsPayload);
+        _traffic = new(mode, Math.Max(16, prbsPayload));
         _saveDir = saveDir ?? Path.Combine(AppContext.BaseDirectory, "received");
     }
 
     private void Log(string m) => (Logger ?? Console.WriteLine).Invoke(m);
+
+    /// <summary>在下一对 tick 前同时切换两端的后台流量，保留连接、在途记录和文件队列。</summary>
+    public void SetTraffic(RoleMode mode, int prbsPayload)
+    {
+        if (prbsPayload is < 16 or > 8184) throw new ArgumentOutOfRangeException(nameof(prbsPayload));
+        if (!Enum.IsDefined(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
+        _traffic = new(mode, prbsPayload);
+    }
 
     /// <summary>启动仿真（立即返回；实例在后台线程内创建，就绪后 Ready=true）。</summary>
     public void Start()
@@ -83,6 +95,8 @@ public sealed class LoopbackSimulator : IDisposable
         if (SampleClockStepMs == 0 && ClockOffsetPpm != 0)
             throw new InvalidOperationException("固定时钟偏差需要启用连续采样。");
         Channel.Reset(ClockOffsetPpm);
+        Downlink.Open();
+        Uplink.Open();
         _running = true;
         Error = null;
         _thread = new Thread(RunLoop) { IsBackground = true, Name = "LoopbackSim" };
@@ -101,10 +115,17 @@ public sealed class LoopbackSimulator : IDisposable
             _libLower = new AtcpLib(atcp2);
             Log($"[Sim] 已加载原生库: 上位机=atcp.dll, 下位机={Path.GetFileName(atcp2)}（隔离副本）");
 
-            up = new UpperEngine(_libUpper, _config, _mode, Channel, _prbsOrder, _prbsPayload)
-            { Logger = Logger, FileSaveDir = _saveDir };
-            low = new LowerEngine(_libLower, _config, _mode, Channel, _prbsOrder, _prbsPayload)
-            { Logger = Logger, FileSaveDir = _saveDir };
+            var traffic = _traffic;
+            up = new UpperEngine(_libUpper, _config, traffic.Mode, Channel, _prbsOrder, traffic.Payload)
+            {
+                Logger = Logger, FileSaveDir = _saveDir, Outbox = Downlink,
+                PeerOutbox = Uplink, TextReceived = TextReceived
+            };
+            low = new LowerEngine(_libLower, _config, traffic.Mode, Channel, _prbsOrder, traffic.Payload)
+            {
+                Logger = Logger, FileSaveDir = _saveDir, Outbox = Uplink,
+                PeerOutbox = Downlink, TextReceived = TextReceived
+            };
 
             // create/tick/destroy 必须同线程：在本线程内 Prepare 两实例
             Channel.BeginStep(SampleClockStepMs, _config.SampleRate);
@@ -117,6 +138,9 @@ public sealed class LoopbackSimulator : IDisposable
 
             while (_running)
             {
+                traffic = _traffic;
+                up.SetTraffic(traffic.Mode, traffic.Payload);
+                low.SetTraffic(traffic.Mode, traffic.Payload);
                 Channel.BeginStep(SampleClockStepMs, _config.SampleRate);
                 up.TickOnce();   // 上位机：写下行、读上行
                 low.TickOnce();  // 下位机：读下行、写上行 → 天然形成 1-tick 流水
@@ -135,6 +159,8 @@ public sealed class LoopbackSimulator : IDisposable
             Ready = false;
             try { up?.Stop(); } catch { /* ignore */ }
             try { low?.Stop(); } catch { /* ignore */ }
+            Downlink.Close();
+            Uplink.Close();
             Upper = null; Lower = null;
             try { _libUpper?.Dispose(); } catch { /* ignore */ }
             try { _libLower?.Dispose(); } catch { /* ignore */ }

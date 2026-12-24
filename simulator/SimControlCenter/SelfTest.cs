@@ -11,7 +11,7 @@ using SimCommon;
 
 namespace SimControlCenter;
 
-public static class SelfTest
+public static partial class SelfTest
 {
     public static bool Run(TimeSpan duration)
     {
@@ -468,21 +468,26 @@ public static class SelfTest
 
             // 中断时两端的取块位置不同。新连接必须从新文件头开始。
             string interrupted = $"interrupted-{Guid.NewGuid():N}.bin";
-            upper.SendFile(new byte[128 * 1024], interrupted);
+            if (sim.Downlink.TrySendFile(new byte[128 * 1024], interrupted, out var partial) != FileQueueResult.Queued)
+                throw new InvalidDataException("中断测试文件未入队");
             WaitFor(() => lower.GetFileSnapshot() is { RxActive: true, RxReceived: >= 8192 },
                     10000, "未观察到部分文件");
+            var next = new byte[32 * 1024];
+            new Random(42).NextBytes(next);
+            if (sim.Downlink.TrySendFile(next, "after-reconnect.bin", out var queued) != FileQueueResult.Queued)
+                throw new InvalidDataException("等待重连的文件未入队");
             sim.Channel.Blackout = true;
             WaitFor(() => upper.GetSnapshot().State != AtcpState.Connected &&
                           lower.GetSnapshot().State != AtcpState.Connected, 10000, "中断未被检测");
+            if (partial?.Progress.Stage != TransferStage.Interrupted || queued?.Progress.Stage != TransferStage.Queued ||
+                upper.GetFileSnapshot().TxActive || lower.GetFileSnapshot().RxActive)
+                throw new InvalidDataException("中断时未正确隔离在途文件与排队文件");
             sim.Channel.Blackout = false;
             if (!WaitConnected(sim, 15000)) throw new TimeoutException("中断后未重新建链");
-            if (upper.GetFileSnapshot().TxActive || lower.GetFileSnapshot().RxActive)
-                throw new InvalidDataException("新会话仍持有旧文件");
-            var next = new byte[32 * 1024];
-            new Random(42).NextBytes(next);
-            upper.SendFile(next, "after-reconnect.bin");
             WaitFor(() => lower.GetFileSnapshot() is { RxComplete: true, RxName: "after-reconnect.bin" },
                     30000, "重连后文件未完成");
+            if (queued.Progress.Stage != TransferStage.Completed)
+                throw new InvalidDataException("排队文件缺少接收校验结果");
             Verify(lower, "after-reconnect.bin", next);
             if (File.Exists(Path.Combine(lower.FileSaveDir, $"recv_L_{interrupted}")))
                 throw new InvalidDataException("中断文件被保存");

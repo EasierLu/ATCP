@@ -4,7 +4,7 @@
  * 将上/下位机主逻辑抽象为可复用引擎：
  *   - 封装 InMemoryAudioTransport(内存信道) + ATCP 实例 + tick 循环
  *   - 暴露线程安全遥测快照(RoleSnapshot)供 GUI 绑定
- *   - 支持 Text(文本回显) / Prbs(伪随机序列性能测试) / Stress(双向压力) / File(文件发送模拟) 四种模式
+ *   - 双向文件和文本随时可发，后台流量可在自动回显、单向 PRBS、双向压力和空闲之间切换
  *
  * 关键：ATCP 库为“单实例/单进程 + 单线程”设计（共享 FFT 工作区 非线程安全）。
  *   同一进程内运行上/下位机两个实例时，必须：
@@ -20,8 +20,8 @@ using System.Threading;
 
 namespace SimCommon;
 
-/// <summary>引擎工作模式。Stress = 双向压力；File = 文件发送模拟（双向可各自发送）。</summary>
-public enum RoleMode { Text = 0, Prbs = 1, Stress = 2, File = 3 }
+/// <summary>后台流量。保留 File 供旧调用方使用，所有档位均可收发文件和文本。</summary>
+public enum RoleMode { Text = 0, Prbs = 1, Stress = 2, Interactive = 3, File = Interactive }
 
 /// <summary>角色（上/下位机）遥测快照。</summary>
 public readonly record struct RoleSnapshot(
@@ -48,7 +48,11 @@ public abstract class RoleEngine : IDisposable
     protected readonly AtcpLib _lib;
     protected readonly AtcpConfig _config;
     protected readonly InMemoryChannel _channel;
-    public RoleMode Mode { get; }
+    public RoleMode Mode { get; private set; }
+    public SimulatorOutbox Outbox { get; internal init; } = new(trackReceipts: false);
+    internal SimulatorOutbox? PeerOutbox { get; init; }
+    internal Action<TextReceipt>? TextReceived { get; init; }
+    private int PayloadBytes { get; set; }
     public Action<string>? Logger { get; set; }
 
     protected InMemoryAudioTransport? _transport;
@@ -75,24 +79,24 @@ public abstract class RoleEngine : IDisposable
     private long _lastGpTime;
     private double _goodputBps;
 
-    // PRBS / 压力测试收发状态
-    private readonly byte[] _prbsFrame;
+    private readonly SimFrame _decoder;
+    private readonly byte[] _receive = new byte[4096];
+    private readonly byte[] _prbsFrame = new byte[SimFrame.MaxBytes];
     private bool _prbsPending;
-    private readonly byte[] _prbsRecvBuf = new byte[4096];
+    private int _prbsLength;
+    private readonly Queue<byte[]> _echoes = new();
+    private byte[]? _message;
+    private uint _textSeq;
+    private long _nextAutoText;
 
-    // ===== 文件发送模拟状态 =====
-    private const int FileChunk = 2048;
-    private readonly object _fileLock = new();
-    private readonly record struct FileRequest(string Name, byte[]? Bytes, string? Path);
     public const int FileQueueLimit = 8;
-    private readonly Queue<FileRequest> _requests = new();
-    private int _queuedBytes;
-    private bool _acceptFiles;
     private readonly FileTxState _fileTx = new();
     private readonly FileRxState _fileRx = new();
-    private readonly byte[] _fileSendBuf = new byte[FileChunk];
+    private TransferTicket? _ticket;
+    private uint _rxId, _rejectedRxId;
+    private readonly byte[] _fileSendBuf = new byte[SimFrame.FileChunk];
     private int _pendingBytes;
-    private readonly byte[] _fileRecvBuf = new byte[4096];
+    private long _fileSubmitted;
     private string _fileRxSavedPath = "";
     /// <summary>接收文件保存目录（默认可执行目录下 received/）。</summary>
     public string FileSaveDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "received");
@@ -111,8 +115,18 @@ public abstract class RoleEngine : IDisposable
         Mode = mode;
         _channel = channel;
         _prbs = new PrbsTester(prbsOrder, prbsPayload);
-        _prbsFrame = new byte[_prbs.FrameSize];
+        PayloadBytes = _prbs.PayloadBytes;
+        _decoder = new SimFrame(ReceiveRecord);
         _fileRx.FileCompleted += SaveReceivedFile;
+    }
+
+    // 仅在两端 tick 之间调整。尚未提交的 PRBS 帧未推进序号，可以按新净荷重建。
+    internal void SetTraffic(RoleMode mode, int payloadBytes)
+    {
+        if (Mode == mode && PayloadBytes == payloadBytes) return;
+        Mode = mode;
+        PayloadBytes = payloadBytes;
+        _prbsPending = false;
     }
 
     protected void Log(string m) => (Logger ?? Console.WriteLine).Invoke(m);
@@ -152,7 +166,7 @@ public abstract class RoleEngine : IDisposable
         Log($"[{Role}] {ConnectVerb} → {(AtcpStatus)rc}");
         if (rc != 0) throw new InvalidOperationException($"{ConnectVerb}: {(AtcpStatus)rc}");
         TickOnce();
-        lock (_fileLock) _acceptFiles = Mode == RoleMode.File;
+        Outbox.Open();
     }
 
     /// <summary>自驱动启动（内部线程）。适用于独立单实例场景。</summary>
@@ -213,16 +227,9 @@ public abstract class RoleEngine : IDisposable
             Log($"[{Role}] {_prevState} → {state}，会话 {diagnostics.SessionId:X8}");
             if (_prevState == AtcpState.Connected)
             {
-                _prbs.DiscardPartial();
-                _prbsPending = false;
-                OnSessionEnded();
-            }
-            if (Mode == RoleMode.File && _prevState == AtcpState.Connected)
-            {
-                // 原生层重连时清空 ARQ 窗口。取块偏移不能作为对端已收到的偏移。
-                if (_fileTx.Active || _pendingBytes > 0 || _fileRx.Active)
+                if (_ticket != null || _fileRx.Active)
                     Log($"[{Role}] 连接中断，已取消未完成的文件传输，恢复后请重新发送。");
-                ClearFileSession();
+                ClearApplicationSession();
             }
             _prevState = state;
             _sessionId = diagnostics.SessionId;
@@ -230,61 +237,140 @@ public abstract class RoleEngine : IDisposable
 
         if (state == AtcpState.Connected)
         {
-            try { OnConnectedTick(_inst); }
-            catch (Exception ex) { Log($"[{Role}] 数据处理异常: {ex.Message}"); }
+            try { PumpApplication(); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or
+                                       UnauthorizedAccessException or DecoderFallbackException)
+            {
+                Log($"[{Role}] 应用流中止，将重建会话。{ex.Message}");
+                ClearApplicationSession();
+                _lib.Disconnect(_inst);
+                DoConnect(_inst);
+                state = _prevState = _lib.GetState(_inst);
+                diagnostics = _lib.GetDiagnostics(_inst);
+                _sessionId = diagnostics.SessionId;
+            }
         }
         PublishSnapshot(state, diagnostics);
     }
 
-    /* ===== 供子类实现/使用的方法 ===== */
-
     protected abstract int DoConnect(IntPtr inst);
-    protected abstract void OnConnectedTick(IntPtr inst);
-    protected virtual void OnSessionEnded() { }
 
-    protected int Recv(byte[] buf, out int received)
+    // 所有记录共用一条有序流。先收后发，优先处理短消息和文件，再用剩余带宽生成测试流量。
+    private void PumpApplication()
     {
-        int rc = _lib.Recv(_inst, buf, (nuint)buf.Length, out nuint got);
-        received = (int)got;
-        if ((AtcpStatus)rc == AtcpStatus.Ok && received > 0)
-            Interlocked.Add(ref _rxBytesTotal, received);
-        return rc;
+        while (_echoes.Count < 16)
+        {
+            var status = (AtcpStatus)_lib.Recv(_inst, _receive, (nuint)_receive.Length, out nuint n);
+            if (status == AtcpStatus.ErrBufferEmpty) break;
+            if (status != AtcpStatus.Ok) throw new IOException($"读取应用流失败 ({status})");
+            if (n == 0) break;
+            _rxBytesTotal += (long)n;
+            _decoder.Feed(_receive.AsSpan(0, (int)n));
+        }
+
+        if (_message == null)
+        {
+            if (_echoes.TryDequeue(out var reply)) _message = reply;
+            else if (Outbox.TakeText() is { } text) _message = MakeMessage(RecordKind.Text, ++_textSeq, text);
+        }
+        if (_message != null)
+        {
+            if (Send(_message, _message.Length))
+            {
+                _appSent++;
+                _message = null;
+            }
+            return;
+        }
+
+        if (_ticket == null && Outbox.TakeFile() is { } request) StartFile(request);
+        if (_ticket != null && PumpFile(_ticket)) return;
+
+        if (Mode == RoleMode.Stress || (Mode == RoleMode.Prbs && Role == 'U'))
+        {
+            if (!_prbsPending)
+            {
+                _prbsLength = SimFrame.HeaderBytes + PayloadBytes;
+                _prbs.PrepareFrame(_prbsFrame.AsSpan(0, _prbsLength));
+                _prbsPending = true;
+            }
+            if (Send(_prbsFrame, _prbsLength))
+            {
+                _prbs.Submitted();
+                _prbsPending = false;
+                _appSent++;
+            }
+        }
+        else if (Role == 'U' && Mode == RoleMode.Text && _channel.TimeMs >= _nextAutoText)
+        {
+            _nextAutoText = _channel.TimeMs + 1000;
+            _message = MakeMessage(RecordKind.Text, ++_textSeq, Encoding.UTF8.GetBytes($"Hello MCU! #{_textSeq}"));
+        }
     }
 
-    protected void CountReceivedApp() => Interlocked.Increment(ref _appReceived);
-    protected void CountSentApp() => Interlocked.Increment(ref _appSent);
-
-    /// <summary>PRBS/压力测试：发送一帧确定性载荷（ErrBusy 时保留待发以保证 seq 连续）。</summary>
-    protected void PrbsSend(IntPtr inst)
+    private bool Send(byte[] frame, int n)
     {
-        if (!_prbsPending)
-        {
-            _prbs.PrepareFrame(_prbsFrame);
-            _prbsPending = true;
-        }
-        var rc = (AtcpStatus)_lib.Send(inst, _prbsFrame, (nuint)_prbsFrame.Length);
-        if (rc == AtcpStatus.Ok)
-        {
-            _prbs.Submitted();
-            CountSentApp();
-            _prbsPending = false;
-        }
-        else if (rc != AtcpStatus.ErrBusy) throw new IOException($"PRBS 提交失败 ({rc})");
+        var status = (AtcpStatus)_lib.Send(_inst, frame, (nuint)n);
+        if (status == AtcpStatus.ErrBusy) return false;
+        if (status != AtcpStatus.Ok) throw new IOException($"提交应用记录失败 ({status})");
+        return true;
     }
 
-    /// <summary>PRBS/压力测试：接收并逐比特校验（统计交付 BER / 丢帧）。</summary>
-    protected void PrbsRecvCheck(IntPtr inst)
+    private static byte[] MakeMessage(RecordKind kind, uint id, ReadOnlySpan<byte> text)
     {
-        while ((AtcpStatus)Recv(_prbsRecvBuf, out int received) == AtcpStatus.Ok && received > 0)
+        var frame = new byte[SimFrame.HeaderBytes + text.Length];
+        SimFrame.WriteHeader(frame, kind, id, text.Length);
+        text.CopyTo(frame.AsSpan(SimFrame.HeaderBytes));
+        return frame;
+    }
+
+    private void ReceiveRecord(RecordKind kind, uint id, ReadOnlySpan<byte> frame)
+    {
+        var payload = frame[SimFrame.HeaderBytes..];
+        switch (kind)
         {
-            int complete = _prbs.FeedAndCount(_prbsRecvBuf.AsSpan(0, received));
-            Interlocked.Add(ref _appReceived, complete);
+            case RecordKind.Prbs:
+                _prbs.AcceptRecord(id, payload);
+                _appReceived++;
+                break;
+            case RecordKind.Text:
+            case RecordKind.Echo:
+                string text = FileFrame.Utf8.GetString(payload);
+                bool echo = kind == RecordKind.Echo;
+                if (!echo) _echoes.Enqueue(MakeMessage(RecordKind.Echo, id, payload));
+                _appReceived++;
+                TextReceived?.Invoke(new(Role, text, echo));
+                Log($"[{Role}] {(echo ? "收到回显" : "收到文本")} {text}");
+                break;
+            case RecordKind.FileData:
+                if (id == _rejectedRxId) break;
+                if (_fileRx.Active && id != _rxId)
+                    throw new InvalidDataException("上一个文件尚未结束，收到了另一文件的数据。");
+                _rxId = id;
+                _fileRx.SaveDirectory = FileSaveDir;
+                long received = _fileRx.Active ? _fileRx.Received : 0;
+                try { _fileRx.Feed(payload); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                           InvalidDataException or DecoderFallbackException)
+                {
+                    // 记录间有明确边界，单文件写盘失败无需中断反向传输或重建链路。
+                    _rejectedRxId = id;
+                    PeerOutbox?.ReportReceipt(id, received, "", $"接收失败，{ex.Message}");
+                    Log($"[{Role}] 接收文件失败，{ex.Message}");
+                    break;
+                }
+                if (!_fileRx.Complete) PeerOutbox?.ReportReceipt(id, _fileRx.Received);
+                break;
+            case RecordKind.FileCancel:
+                if (_rxId == id && _fileRx.Active)
+                {
+                    _fileRx.ClearCurrent();
+                    _fileRxSavedPath = "";
+                }
+                break;
         }
     }
 
-    /* ===== 文件发送模拟 ===== */
-
-    /// <summary>供已有调用方使用。队列满时显式失败，GUI 可使用 TrySendFile。</summary>
     public void SendFile(byte[] bytes, string name)
     {
         FileQueueResult result = TrySendFile(bytes, name);
@@ -292,119 +378,118 @@ public abstract class RoleEngine : IDisposable
             throw new InvalidOperationException($"文件未入队 {name} ({result})");
     }
 
-    public FileQueueResult TrySendFile(byte[] bytes, string name)
-    {
-        ArgumentNullException.ThrowIfNull(bytes);
-        if (!FileFrame.ValidName(name)) return FileQueueResult.InvalidName;
-        if (bytes.Length > FileFrame.MemoryLimit) return FileQueueResult.TooLarge;
-        lock (_fileLock)
-        {
-            if (!_acceptFiles) return FileQueueResult.NotRunning;
-            if (_requests.Count >= FileQueueLimit || bytes.Length > FileFrame.MemoryLimit - _queuedBytes)
-                return FileQueueResult.Full;
-            _requests.Enqueue(new(name, (byte[])bytes.Clone(), null));
-            _queuedBytes += bytes.Length;
-        }
-        return FileQueueResult.Queued;
-    }
+    public FileQueueResult TrySendFile(byte[] bytes, string name) => Outbox.TrySendFile(bytes, name, out _);
+    public FileQueueResult TrySendFile(string path) => Outbox.TrySendFile(path, out _);
 
-    public FileQueueResult TrySendFile(string path)
+    private void StartFile(SimulatorOutbox.Request request)
     {
-        string full = Path.GetFullPath(path);
-        var info = new FileInfo(full);
-        if (!FileFrame.ValidName(info.Name)) return FileQueueResult.InvalidName;
-        if (!info.Exists) return FileQueueResult.Unavailable;
-        if (info.Length > uint.MaxValue) return FileQueueResult.TooLarge;
-        lock (_fileLock)
-        {
-            if (!_acceptFiles) return FileQueueResult.NotRunning;
-            if (_requests.Count >= FileQueueLimit) return FileQueueResult.Full;
-            _requests.Enqueue(new(info.Name, null, full));
-        }
-        return FileQueueResult.Queued;
-    }
-
-    private void StartNextFile()
-    {
-        FileRequest request;
-        lock (_fileLock)
-        {
-            if (!_requests.TryDequeue(out request)) return;
-            _queuedBytes -= request.Bytes?.Length ?? 0;
-        }
+        var ticket = request.Ticket;
         try
         {
             Stream source = request.Bytes != null
                 ? new MemoryStream(request.Bytes, writable: false)
                 : new FileStream(request.Path!, FileMode.Open, FileAccess.Read, FileShare.Read,
                                  65536, FileOptions.SequentialScan);
-            _fileTx.Begin(request.Name, source);
-            Log($"[{Role}] 开始发送 {request.Name} ({_fileTx.FileLength} 字节)");
+            _fileTx.Begin(ticket.Name, source);
+            _ticket = ticket;
+            _fileSubmitted = 0;
+            Log($"[{Role}] 开始发送 {ticket.Name} ({_fileTx.FileLength} 字节)");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            Log($"[{Role}] 无法打开文件 {request.Name}，已跳过。{ex.Message}");
+            Outbox.Finish(ticket, TransferStage.Failed, ex.Message);
+            Log($"[{Role}] 无法打开文件 {ticket.Name}，已跳过。{ex.Message}");
         }
     }
 
-    protected void PumpFileTransfer(IntPtr inst)
+    // 返回 true 表示本轮占用发送槽。忙时保存原分块，下一轮重试，不回退或重复读取源文件。
+    private bool PumpFile(TransferTicket ticket)
     {
-        try
+        var progress = ticket.Progress;
+        if (progress.Paused) return false;
+        if (progress.Stage is TransferStage.Cancelling or TransferStage.Failed)
         {
-            if (!_fileTx.Active && _pendingBytes == 0) StartNextFile();
-            _fileTx.HashStep();
-            if (_pendingBytes == 0) _pendingBytes = _fileTx.ReadChunk(_fileSendBuf);
-            if (_pendingBytes > 0)
+            if (progress.Stage == TransferStage.Cancelling && _fileSubmitted > 0)
             {
-                var result = (AtcpStatus)_lib.Send(inst, _fileSendBuf, (nuint)_pendingBytes);
-                if (result == AtcpStatus.Ok)
-                {
-                    _pendingBytes = 0;
-                    if (!_fileTx.Active) CountSentApp();
-                }
-                else if (result != AtcpStatus.ErrBusy)
-                    throw new IOException($"文件提交失败 ({result})");
+                SimFrame.WriteHeader(_fileSendBuf, RecordKind.FileCancel, ticket.Id, 0);
+                if (!Send(_fileSendBuf, SimFrame.HeaderBytes)) return true;
             }
+            _fileTx.ClearCurrent();
+            _pendingBytes = 0;
+            _fileSubmitted = 0;
+            _ticket = null;
+            if (progress.Stage == TransferStage.Cancelling)
+            {
+                Outbox.Finish(ticket, TransferStage.Cancelled);
+                Log($"[{Role}] 已取消 {ticket.Name}");
+            }
+            return true;
+        }
 
-            _fileRx.SaveDirectory = FileSaveDir;
-            while ((AtcpStatus)Recv(_fileRecvBuf, out int got) == AtcpStatus.Ok && got > 0)
-                _fileRx.Feed(_fileRecvBuf, got);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or
-                                   UnauthorizedAccessException or DecoderFallbackException)
+        if (_fileTx.Hashing)
         {
-            // 半个文件之后无法在原字节流内寻找可靠的头部边界。保留尚未开始的队列。
-            Log($"[{Role}] 文件流中止，将重建会话。{ex.Message}");
-            ClearFileSession();
-            _lib.Disconnect(inst);
-            DoConnect(inst);
+            _fileTx.HashStep();
+            ticket.Hashed(_fileTx.HashedBytes, _fileTx.FileLength);
+            if (_fileTx.Hashing) return true;
         }
+        if (_pendingBytes == 0)
+        {
+            int n = _fileTx.ReadChunk(_fileSendBuf.AsSpan(SimFrame.HeaderBytes));
+            SimFrame.WriteHeader(_fileSendBuf, RecordKind.FileData, ticket.Id, n);
+            _pendingBytes = n + SimFrame.HeaderBytes;
+        }
+        lock (ticket.SubmissionGate)
+        {
+            if (ticket.Progress is { Paused: true } or { Stage: TransferStage.Cancelling }) return true;
+            if (!Send(_fileSendBuf, _pendingBytes)) return true;
+            _fileSubmitted = _fileTx.PayloadSent;
+            ticket.Submitted(_fileSubmitted, !_fileTx.Active);
+            _pendingBytes = 0;
+            if (!_fileTx.Active)
+            {
+                _appSent++;
+                _ticket = null;
+            }
+        }
+        return true;
     }
 
-    private void ClearFileSession()
+    private void ClearApplicationSession()
     {
+        _decoder.Reset();
+        _prbsPending = false;
+        _message = null;
+        _echoes.Clear();
+        _nextAutoText = 0;
         _pendingBytes = 0;
+        _fileSubmitted = 0;
+        _ticket?.Finish(TransferStage.Interrupted, "会话中断，请重新发送");
+        _ticket = null;
+        Outbox.EndSession();
         _fileTx.ClearCurrent();
         _fileRx.ClearCurrent();
         _fileRxSavedPath = "";
+        _rxId = _rejectedRxId = 0;
     }
 
     private void SaveReceivedFile()
     {
         _fileRxSavedPath = "";
-        if (!_fileRx.Verified)
+        string error = "";
+        if (!_fileRx.Verified) error = "SHA-256 校验失败";
+        else
         {
-            Log($"[{Role}] 文件校验失败，未保存 {_fileRx.Name}");
-            return;
+            try
+            {
+                string safe = MakeSafeName(_fileRx.Name);
+                _fileRxSavedPath = _fileRx.Commit($"recv_{Role}_{safe}");
+                _appReceived++;
+                Log($"[{Role}] 校验通过并保存 {_fileRx.Name} ({_fileRx.FileLength} 字节) → {_fileRxSavedPath}");
+            }
+            catch (Exception ex) { error = $"保存失败，{ex.Message}"; }
         }
-        try
-        {
-            string safe = MakeSafeName(_fileRx.Name);
-            _fileRxSavedPath = _fileRx.Commit($"recv_{Role}_{safe}");
-            CountReceivedApp();
-            Log($"[{Role}] 校验通过并保存 {_fileRx.Name} ({_fileRx.FileLength} 字节) → {_fileRxSavedPath}");
-        }
-        catch (Exception ex) { Log($"[{Role}] 保存接收文件失败 {ex.Message}"); }
+        if (error.Length > 0) Log($"[{Role}] {_fileRx.Name} {error}");
+        PeerOutbox?.ReportReceipt(_rxId, _fileRx.Received, _fileRxSavedPath, error);
     }
 
     private static string MakeSafeName(string name)
@@ -451,14 +536,11 @@ public abstract class RoleEngine : IDisposable
         {
             Diagnostics = diagnostics, TimeMs = now, ReceivedBytes = rxBytes
         };
-        long submitted = Math.Max(0, _fileTx.PayloadSent - _pendingBytes);
-        int queued;
-        lock (_fileLock) queued = _requests.Count;
         var file = new FileTransferSnapshot(
-            _fileTx.Active || _pendingBytes > 0, _fileTx.Name, _fileTx.FileLength, submitted,
+            _ticket != null, _fileTx.Name, _fileTx.FileLength, _fileSubmitted,
             _fileRx.Active, _fileRx.Name, _fileRx.FileLength, _fileRx.Received,
             _fileRx.Complete, _fileRx.Verified, _fileRx.Complete ? _fileRxSavedPath : "", _fileRx.CompletedCount)
-        { Queued = queued, Hashing = _fileTx.Hashing };
+        { Queued = Outbox.WaitingCount, Hashing = _fileTx.Hashing };
         lock (_snapshotLock)
         {
             _snapshot = snapshot;
@@ -493,17 +575,8 @@ public abstract class RoleEngine : IDisposable
         _transport = null;
         _prevState = AtcpState.Idle;
         _sessionId = 0;
-        OnSessionEnded();
-        if (Mode == RoleMode.File)
-        {
-            lock (_fileLock)
-            {
-                _acceptFiles = false;
-                _requests.Clear();
-                _queuedBytes = 0;
-            }
-            ClearFileSession();
-        }
+        Outbox.Close();
+        ClearApplicationSession();
         lock (_snapshotLock)
         {
             _snapshot = _snapshot with { State = AtcpState.Idle };
@@ -524,55 +597,11 @@ public sealed class UpperEngine : RoleEngine
     public override char Role => 'U';
     protected override string ConnectVerb => "atcp_connect";
 
-    private long _lastSend = -10;
-    private int _textSeq;
-    private readonly byte[] _recvBuf = new byte[4096];
-
     public UpperEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, InMemoryChannel channel,
         int prbsOrder = 15, int prbsPayload = 64)
         : base(lib, config, mode, channel, prbsOrder, prbsPayload) { }
 
     protected override int DoConnect(IntPtr inst) => _lib.Connect(inst);
-    protected override void OnSessionEnded() => _lastSend = -10;
-
-    protected override void OnConnectedTick(IntPtr inst)
-    {
-        if (Mode == RoleMode.File) { PumpFileTransfer(inst); return; }
-
-        // PRBS(单向下行) 与 Stress(双向) 上位机行为一致：持续发送 + 校验接收。
-        if (IsPrbsLike)
-        {
-            PrbsSend(inst);
-            PrbsRecvCheck(inst);
-            return;
-        }
-
-        // --- 文本模式：发送 ---
-        if (_channel.TimeMs - _lastSend >= 10)
-        {
-            string msg = $"[Upper→Lower #{_textSeq}] Hello MCU! {DateTime.Now:HH:mm:ss.fff}";
-            byte[] data = Encoding.UTF8.GetBytes(msg);
-            int rc = _lib.Send(inst, data, (nuint)data.Length);
-            if ((AtcpStatus)rc == AtcpStatus.Ok)
-            {
-                _textSeq++; CountSentApp();
-                _lastSend = _channel.TimeMs;
-                Log($"[U] 发送 #{_textSeq}: {msg}");
-            }
-            else if ((AtcpStatus)rc != AtcpStatus.ErrBusy)
-            {
-                _lastSend = _channel.TimeMs;
-            }
-        }
-
-        // --- 文本模式：接收 ---
-        int r = Recv(_recvBuf, out int received);
-        if ((AtcpStatus)r == AtcpStatus.Ok && received > 0)
-        {
-            CountReceivedApp();
-            Log($"[U] 收到: {Encoding.UTF8.GetString(_recvBuf, 0, received)}");
-        }
-    }
 }
 
 /// <summary>下位机引擎（被动端：atcp_accept）。</summary>
@@ -581,52 +610,9 @@ public sealed class LowerEngine : RoleEngine
     public override char Role => 'L';
     protected override string ConnectVerb => "atcp_accept";
 
-    private readonly byte[] _recvBuf = new byte[4096];
-
-    private byte[]? _echoPending;
-    protected override void OnSessionEnded() => _echoPending = null;
-
     public LowerEngine(AtcpLib lib, AtcpConfig config, RoleMode mode, InMemoryChannel channel,
         int prbsOrder = 15, int prbsPayload = 64)
         : base(lib, config, mode, channel, prbsOrder, prbsPayload) { }
 
     protected override int DoConnect(IntPtr inst) => _lib.Accept(inst);
-
-    protected override void OnConnectedTick(IntPtr inst)
-    {
-        if (Mode == RoleMode.File) { PumpFileTransfer(inst); return; }
-
-        // 双向压力：下位机也持续发送 PRBS（上行），并校验下行接收 → 两个方向各自统计 BER。
-        if (Mode == RoleMode.Stress)
-        {
-            PrbsSend(inst);
-            PrbsRecvCheck(inst);
-            return;
-        }
-
-        // 单向下行测试：仅校验下行 PRBS（不回显），洁净隔离下行信道性能。
-        if (Mode == RoleMode.Prbs)
-        {
-            PrbsRecvCheck(inst);
-            return;
-        }
-
-        // 发送槽仍忙时暂缓读取，让接收窗口向对端传递背压。
-        if (_echoPending == null)
-        {
-            int r = Recv(_recvBuf, out int received);
-            if ((AtcpStatus)r != AtcpStatus.Ok || received <= 0) return;
-            CountReceivedApp();
-            string recvMsg = Encoding.UTF8.GetString(_recvBuf, 0, received);
-            Log($"[L] 收到 {recvMsg}");
-            _echoPending = Encoding.UTF8.GetBytes($"[Echo] {recvMsg}");
-        }
-        var rc = (AtcpStatus)_lib.Send(inst, _echoPending, (nuint)_echoPending.Length);
-        if (rc == AtcpStatus.Ok)
-        {
-            CountSentApp();
-            _echoPending = null;
-        }
-        else if (rc != AtcpStatus.ErrBusy) throw new IOException($"回显提交失败 ({rc})");
-    }
 }

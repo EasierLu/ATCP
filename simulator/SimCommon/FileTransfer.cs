@@ -46,6 +46,7 @@ public sealed class FileTxState : IDisposable
     public long FileLength { get; private set; }
     public bool Active => _source != null;
     public bool Hashing => _hash != null;
+    public long HashedBytes => Hashing ? _source!.Position : FileLength;
     public long PayloadSent { get; private set; }
     public int HeaderLen => _header.Length;
 
@@ -234,7 +235,11 @@ public sealed class FileRxState : IDisposable
     public void Feed(byte[] data, int n)
     {
         ArgumentNullException.ThrowIfNull(data);
-        ReadOnlySpan<byte> input = data.AsSpan(0, n);
+        Feed(data.AsSpan(0, n));
+    }
+
+    internal void Feed(ReadOnlySpan<byte> input)
+    {
         try
         {
             while (!input.IsEmpty)
