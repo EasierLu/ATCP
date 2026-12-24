@@ -27,6 +27,8 @@ public sealed partial class MainViewModel : ObservableObject
     private int _prbsPayload = 2040;
     private string _logSearch = "";
     private const int HistoryLimit = 180;
+    private readonly List<double> _times = new();
+    private long? _firstSampleMs;
     private readonly List<double> _upGoodput = new(), _upSnr = new(), _lowGoodput = new(), _lowSnr = new();
 
     public MetricsViewModel Metrics { get; } = new();
@@ -36,6 +38,7 @@ public sealed partial class MainViewModel : ObservableObject
     public IReadOnlyList<double> UpperSnrHist => _upSnr;
     public IReadOnlyList<double> LowerGoodputHist => _lowGoodput;
     public IReadOnlyList<double> LowerSnrHist => _lowSnr;
+    public IReadOnlyList<double> SampleTimes => _times;
     internal int RunNumber { get; private set; }
     public bool IsRunning => _isRunning;
     public bool NotRunning => !_isRunning;
@@ -192,6 +195,8 @@ public sealed partial class MainViewModel : ObservableObject
             _isRunning = true;
             RunNumber++;
             _runTime.Restart();
+            _times.Clear();
+            _firstSampleMs = null;
             _upGoodput.Clear();
             _lowGoodput.Clear();
             _upSnr.Clear();
@@ -279,13 +284,19 @@ public sealed partial class MainViewModel : ObservableObject
                 Inform($"双端已连接  ·  会话 {up.Diagnostics.SessionId:X8}");
             else if (!connected && !Blackout) Inform("链路中断，等待重新连接。正在传输的文件需重新发送。", true);
         }
-        Push(_upGoodput, up.GoodputBps / 1000.0);
-        Push(_upSnr, up.Stats.SnrDb);
-        Push(_lowGoodput, low.GoodputBps / 1000.0);
-        Push(_lowSnr, low.Stats.SnrDb);
+        _firstSampleMs ??= low.TimeMs;
+        Push(_times, (low.TimeMs - _firstSampleMs.Value) / 1000.0);
+        Push(_upGoodput, connected ? up.GoodputBps / 1000.0 : double.NaN);
+        Push(_upSnr, connected ? up.Stats.SnrDb : double.NaN);
+        Push(_lowGoodput, connected ? low.GoodputBps / 1000.0 : double.NaN);
+        Push(_lowSnr, connected ? low.Stats.SnrDb : double.NaN);
     }
 
-    public float[] GetWaveform(bool downlink) => _sim?.Channel.GetWaveform(downlink) ?? [];
+    internal void CopyWaveform(bool downlink, float[] samples)
+    {
+        if (_sim == null || Blackout) Array.Clear(samples);
+        else _sim.Channel.CopyWaveform(downlink, samples);
+    }
     private static void Push(List<double> list, double value)
     {
         list.Add(value);

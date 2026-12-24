@@ -17,14 +17,14 @@ public sealed class WaterfallPlot : FrameworkElement
     private int _w, _h;
 
     private const int BmpW = 256;   // 频率分辨率（列数）
-    private const int BmpH = 128;   // 时间深度（行数）
+    private const int BmpH = 80;    // 每次显示刷新采集一行
 
     /// <summary>颜色映射下限 (dB)，低于此值显示为地板色（暗）。</summary>
     public double DbFloor { get; set; } = -90.0;
     /// <summary>颜色映射上限 (dB)，高于此值显示为峰值色（红）。</summary>
     public double DbCeil { get; set; } = -30.0;
     public string Title { get; set; } = string.Empty;
-    public Brush AxisTextBrush { get; set; } = new SolidColorBrush(Color.FromRgb(0xC8, 0xD0, 0xD8));
+    public Brush AxisTextBrush { get; set; } = new SolidColorBrush(Color.FromRgb(0x23, 0x3B, 0x53));
 
     public WaterfallPlot()
     {
@@ -44,8 +44,7 @@ public sealed class WaterfallPlot : FrameworkElement
         if (_bmp != null) return;
         _w = BmpW; _h = BmpH;
         _pixels = new int[_w * _h];
-        int black = unchecked((int)0xFF000000);
-        for (int i = 0; i < _pixels.Length; i++) _pixels[i] = black;
+        Array.Fill(_pixels, ColorBgra(Colormap(0)));
         _bmp = new WriteableBitmap(_w, _h, 96, 96, PixelFormats.Bgra32, null);
         _bmp.WritePixels(new Int32Rect(0, 0, _w, _h), _pixels, _w * 4, 0);
     }
@@ -83,35 +82,46 @@ public sealed class WaterfallPlot : FrameworkElement
     protected override void OnRender(DrawingContext dc)
     {
         double w = ActualWidth, h = ActualHeight;
-        if (w <= 1 || h <= 1) return;
+        if (w <= 1 || h <= 23) return;
         EnsureBitmap();
-        dc.DrawImage(_bmp, new Rect(0, 0, w, h));
+        // 标题位于图像外，不遮挡最靠上的最新频谱。
+        var area = new Rect(0, 23, w, h - 23);
+        dc.PushClip(new RectangleGeometry(area, 5, 5));
+        dc.DrawImage(_bmp, area);
+        dc.Pop();
 
         if (!string.IsNullOrEmpty(Title))
         {
             double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
             var ft = new FormattedText(Title, System.Globalization.CultureInfo.CurrentUICulture,
-                FlowDirection.LeftToRight, new Typeface("Segoe UI, Microsoft YaHei"), 11.5, AxisTextBrush, dpi);
-            // 半透明底衬提升文字可读性
-            dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(0x88, 0, 0, 0)), null,
-                new Rect(2, 2, ft.Width + 10, ft.Height + 3));
-            dc.DrawText(ft, new Point(7, 3));
+                FlowDirection.LeftToRight, new Typeface("Segoe UI, Microsoft YaHei UI"), 12, AxisTextBrush, dpi);
+            dc.DrawText(ft, new Point(4, 1));
         }
     }
 
     private static int ColorBgra((byte r, byte g, byte b) c)
         => unchecked((int)(0xFF000000u | ((uint)c.r << 16) | ((uint)c.g << 8) | c.b));
 
-    // 黑 → 蓝 → 青 → 绿 → 黄 → 红 渐变（暗地板，突出信号峰值）
+    // 图例和像素采用同一组色标。
     private static readonly (double p, byte r, byte g, byte b)[] Stops =
     {
-        (0.0,   0,   0,   0),
-        (0.2,   0,   0, 180),
-        (0.4,   0, 180, 200),
-        (0.6,   0, 200,  60),
-        (0.8, 230, 220,   0),
-        (1.0, 240,  40,   0),
+        (0.0,  17,  40,  63),
+        (0.2,  32,  63, 135),
+        (0.4,  38, 128, 202),
+        (0.6,  30, 198, 177),
+        (0.8, 239, 215, 102),
+        (1.0, 255, 108,  68),
     };
+
+    public static LinearGradientBrush Legend { get; } = BuildLegend();
+
+    private static LinearGradientBrush BuildLegend()
+    {
+        var brush = new LinearGradientBrush { EndPoint = new Point(1, 0) };
+        foreach (var stop in Stops) brush.GradientStops.Add(new GradientStop(Color.FromRgb(stop.r, stop.g, stop.b), stop.p));
+        brush.Freeze();
+        return brush;
+    }
 
     private static (byte r, byte g, byte b) Colormap(double t)
     {

@@ -116,8 +116,8 @@
                     </DockPanel>
                     <Grid Height="157">
                         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
-                        <local:TracePlot x:Name="Goodput" Title="接收吞吐  /  kbps"/>
-                        <local:TracePlot x:Name="Snr" Grid.Column="2" Title="接收 SNR  /  dB"/>
+                        <local:TracePlot x:Name="Goodput" Title="接收吞吐  /  kbps" XUnit="s" Unit="kbps"/>
+                        <local:TracePlot x:Name="Snr" Grid.Column="2" Title="接收 SNR  /  dB" XUnit="s" Unit="dB"/>
                     </Grid>
                     <TextBlock Text="{Binding Metrics.ChannelStats}" Style="{StaticResource Hint}" Margin="0,10,0,0"/>
                 </StackPanel>

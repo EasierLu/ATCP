@@ -7,9 +7,45 @@
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="Margin" Value="0,15,0,6"/>
         </Style>
+        <Style x:Key="SliderTrack" TargetType="RepeatButton">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RepeatButton">
+                        <Border Background="Transparent">
+                            <Border Height="4" CornerRadius="2" Background="{TemplateBinding Background}"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style TargetType="Slider">
             <Setter Property="Margin" Value="0,3,0,4"/>
             <Setter Property="IsMoveToPointEnabled" Value="True"/>
+            <Setter Property="Height" Value="20"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Track x:Name="PART_Track">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Style="{StaticResource SliderTrack}" Background="{StaticResource Blue}" Command="{x:Static Slider.DecreaseLarge}"/>
+                            </Track.DecreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb Width="16" Height="16" Cursor="Hand">
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Ellipse Stroke="{StaticResource Blue}" StrokeThickness="3" Fill="White"/>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Style="{StaticResource SliderTrack}" Background="{StaticResource Line}" Command="{x:Static Slider.IncreaseLarge}"/>
+                            </Track.IncreaseRepeatButton>
+                        </Track>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
             <Style.Triggers>
                 <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
             </Style.Triggers>
@@ -178,15 +214,8 @@
                 <DockPanel Grid.Row="1" Grid.ColumnSpan="3" Margin="2,8,2,0">
                     <CheckBox x:Name="Freeze" Content="冻结图像" DockPanel.Dock="Right" ToolTip="只暂停图像刷新，收发继续"/>
                     <TextBlock Text="瀑布图  −90 dB" Style="{StaticResource Hint}"/>
-                    <Border CornerRadius="3" Width="113" Height="9" VerticalAlignment="Center" Margin="8,0">
-                        <Border.Background>
-                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-                                <GradientStop Color="Black" Offset="0"/><GradientStop Color="#0000B4" Offset=".2"/>
-                                <GradientStop Color="#00B4C8" Offset=".4"/><GradientStop Color="#00C83C" Offset=".6"/>
-                                <GradientStop Color="#E6DC00" Offset=".8"/><GradientStop Color="#F02800" Offset="1"/>
-                            </LinearGradientBrush>
-                        </Border.Background>
-                    </Border>
+                    <Border CornerRadius="3" Width="113" Height="9" VerticalAlignment="Center" Margin="8,0"
+                            Background="{x:Static local:WaterfallPlot.Legend}"/>
                     <TextBlock Text="−30 dB" Style="{StaticResource Hint}"/>
                 </DockPanel>
             </Grid>

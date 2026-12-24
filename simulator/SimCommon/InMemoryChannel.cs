@@ -232,11 +232,11 @@ public sealed class InMemoryChannel
         {
             float[] ring = downlink ? _dlWave : _ulWave;
             int pos = downlink ? _dlWavePos : _ulWavePos;
-            for (int i = 0; i < n; i++)
-            {
-                ring[pos] = data[i];
-                pos = (pos + 1) % WaveCap;
-            }
+            int take = Math.Min(WaveCap, n);
+            int first = Math.Min(WaveCap - pos, take);
+            Array.Copy(data, n - take, ring, pos, first);
+            Array.Copy(data, n - take + first, ring, 0, take - first);
+            pos = (pos + take) % WaveCap;
             if (downlink) _dlWavePos = pos; else _ulWavePos = pos;
         }
     }
@@ -244,13 +244,23 @@ public sealed class InMemoryChannel
     /// <summary>获取最近波形（按时间顺序，最旧在前）。</summary>
     public float[] GetWaveform(bool downlink)
     {
+        var result = new float[WaveCap];
+        CopyWaveform(downlink, result);
+        return result;
+    }
+
+    /// <summary>仅拷贝绘图所需的末尾采样，按时间从旧到新，复用界面缓冲。</summary>
+    public void CopyWaveform(bool downlink, Span<float> destination)
+    {
+        if (destination.Length > WaveCap) throw new ArgumentOutOfRangeException(nameof(destination));
         lock (_waveLock)
         {
             float[] ring = downlink ? _dlWave : _ulWave;
             int pos = downlink ? _dlWavePos : _ulWavePos;
-            var outp = new float[WaveCap];
-            for (int i = 0; i < WaveCap; i++) outp[i] = ring[(pos + i) % WaveCap];
-            return outp;
+            int start = (pos + WaveCap - destination.Length) % WaveCap;
+            int first = Math.Min(WaveCap - start, destination.Length);
+            ring.AsSpan(start, first).CopyTo(destination);
+            ring.AsSpan(0, destination.Length - first).CopyTo(destination[first..]);
         }
     }
 

@@ -124,6 +124,41 @@ public static partial class SelfTest
             throw new InvalidDataException("时钟偏差分块不一致");
     }
 
+    private static void CheckSpectrum()
+    {
+        var channel = new InMemoryChannel(new ChannelConfig { Enabled = false });
+        var input = new float[2 * 5500];
+        for (int i = 0; i < input.Length / 2; i++)
+        {
+            input[2 * i] = i;
+            input[2 * i + 1] = -i;
+        }
+        channel.WriteFromUpper(input, 5000);
+        channel.WriteFromUpper(input, 500);
+        var tail = new float[1024];
+        channel.CopyWaveform(true, tail);
+        for (int i = 0; i < tail.Length; i++)
+            if (tail[i] != (i < 524 ? 4476 + i : i - 524))
+                throw new InvalidDataException("波形回绕时末尾采样错位");
+        var fft = new Fft.Spectrum(tail.Length);
+        Array.Clear(tail);
+        tail[512] = 1;
+        double expected = 20 * Math.Log10((.5 - .5 * Math.Cos(2 * Math.PI * 512 / 1023)) / 512 + 1e-12);
+        if (fft.Analyze(tail).Any(v => Math.Abs(v - expected) > 1e-9))
+            throw new InvalidDataException("Hann 窗单位脉冲谱异常");
+        channel.CopyWaveform(false, tail);
+        if (fft.Analyze(tail).Any(v => Math.Abs(v + 240) > 1e-9))
+            throw new InvalidDataException("频谱残留上一帧数据");
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++)
+        {
+            channel.CopyWaveform(true, tail);
+            fft.Analyze(tail);
+        }
+        if (GC.GetAllocatedBytesForCurrentThread() - start > 1024)
+            throw new InvalidDataException("重复计算频谱时分配了新的采样缓冲");
+    }
+
     private static void CheckClocks(TextWriter log)
     {
         foreach (int ppm in new[] { -200, 200 })
@@ -179,6 +214,8 @@ public static partial class SelfTest
         try
         {
             CheckPrbsParser();
+            CheckSpectrum();
+            sw.WriteLine("波形回绕、Hann 窗幅度与连续 100 次频谱计算的缓冲复用通过");
             CheckClocks(sw);
             var adc = new InMemoryChannel(new ChannelConfig { AdcBits = 8, AdcGain = 2, AwgnEnabled = false });
             float[] pairs = [1, -1, -1, 1, 1f / 512, -1f / 512, -1f / 512, 1f / 512];

@@ -54,26 +54,47 @@ public static class Fft
     /// </summary>
     public static double[] MagnitudeDb(float[] samples, int offset, int size)
     {
-        var re = new double[size];
-        var im = new double[size];
+        var analyzer = new Spectrum(size);
+        if (offset >= 0 && offset <= samples.Length - size)
+            return analyzer.Analyze(samples.AsSpan(offset, size));
+        var padded = new float[size];
         for (int i = 0; i < size; i++)
         {
             int idx = offset + i;
-            double s = (idx >= 0 && idx < samples.Length) ? samples[idx] : 0.0;
-            double win = 0.5 - 0.5 * Math.Cos(2.0 * Math.PI * i / (size - 1)); // Hann
-            re[i] = s * win;
-            im[i] = 0.0;
+            if (idx >= 0 && idx < samples.Length) padded[i] = samples[idx];
         }
-        Forward(re, im);
+        return analyzer.Analyze(padded);
+    }
 
-        int half = size / 2;
-        var outDb = new double[half];
-        for (int k = 0; k < half; k++)
+    /// <summary>固定点数的重复频谱计算。每个方向各用一个实例，输出数组下次调用时覆盖。</summary>
+    public sealed class Spectrum
+    {
+        private readonly double[] _re, _im, _window, _db;
+
+        public Spectrum(int size)
         {
-            double mag = Math.Sqrt(re[k] * re[k] + im[k] * im[k]) / half;
-            outDb[k] = 20.0 * Math.Log10(mag + 1e-12);
+            if (size < 2 || (size & (size - 1)) != 0) throw new ArgumentOutOfRangeException(nameof(size));
+            _re = new double[size];
+            _im = new double[size];
+            _window = new double[size];
+            _db = new double[size / 2];
+            for (int i = 0; i < size; i++)
+                _window[i] = 0.5 - 0.5 * Math.Cos(2.0 * Math.PI * i / (size - 1));
         }
-        return outDb;
+
+        public double[] Analyze(ReadOnlySpan<float> samples)
+        {
+            if (samples.Length != _re.Length) throw new ArgumentException("FFT 输入长度不匹配", nameof(samples));
+            for (int i = 0; i < samples.Length; i++) _re[i] = samples[i] * _window[i];
+            Array.Clear(_im);
+            Forward(_re, _im);
+            for (int k = 0; k < _db.Length; k++)
+            {
+                double mag = Math.Sqrt(_re[k] * _re[k] + _im[k] * _im[k]) / _db.Length;
+                _db[k] = 20.0 * Math.Log10(mag + 1e-12);
+            }
+            return _db;
+        }
     }
 
     /// <summary>返回不大于 n 的最大 2 的幂。</summary>
