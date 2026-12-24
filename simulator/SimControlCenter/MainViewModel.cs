@@ -92,6 +92,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (value < 16 || value > 8184 || !SetField(ref _prbsPayload, value)) return;
             _sim?.SetTraffic(TrafficMode, value);
             OnPropertyChanged(nameof(SubmissionText));
+            OnPropertyChanged(nameof(SweepResultInfo));
         }
     }
     public string SubmissionText => $"净荷 + 8 B 帧头，每次提交 {PrbsPayloadBytes + 8} B";

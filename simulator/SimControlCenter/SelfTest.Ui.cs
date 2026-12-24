@@ -234,11 +234,14 @@ public static partial class SelfTest
                 Layout(3);
                 vm.SweepStartDb = "40";
                 vm.SweepStopDb = "42";
-                vm.SweepStepDb = "abc";
-                Check(!vm.RunSweepCommand.CanExecute(null), "非法输入未拦截");
-                vm.SweepStepDb = "2";
+                var step = window.SweepPage.StepInput;
+                step.SetCurrentValue(TextBox.TextProperty, "abc");
+                step.GetBindingExpression(TextBox.TextProperty)!.UpdateSource();
+                Check(!vm.RunSweepCommand.CanExecute(null) && !window.SweepPage.StartSweep.IsEnabled, "非法输入未拦截");
+                step.SetCurrentValue(TextBox.TextProperty, "2");
+                step.GetBindingExpression(TextBox.TextProperty)!.UpdateSource();
                 vm.SweepDwellSec = "0.8";
-                vm.RunSweepCommand.Execute(null);
+                window.SweepPage.StartSweep.Command.Execute(null);
                 Check(vm.IsSweeping && !vm.CanSubmit && !window.TrafficSelector.IsEnabled && !vm.CanControlChannel,
                     "扫描期间未隔离手动业务");
             });
@@ -263,6 +266,9 @@ public static partial class SelfTest
                 Check(lines.Length == 3 && lines.All(l => l.Split(',').Length == 17), "CSV 列数或记录数不符");
                 window.RefreshPlots();
                 Layout(3, name: "sweep");
+                vm.PrbsPayloadBytes = 56;
+                Check(vm.SweepResultInfo.Contains("2040 B"), "新参数覆盖了上次扫描结果的显示");
+                vm.PrbsPayloadBytes = 2040;
                 vm.RunSweepCommand.Execute(null);
                 vm.StopSweepCommand.Execute(null);
             });
@@ -319,6 +325,36 @@ public static partial class SelfTest
             {
                 Check(!vm.IsConnected && !vm.Metrics.UpperConnected && !vm.Metrics.LowerConnected,
                     "停止后仍显示已连接");
+                vm.TrafficMode = RoleMode.Text;
+                vm.ChannelEnabled = vm.AwgnEnabled = false;
+                vm.SnrDb = 5;
+                vm.SweepStartDb = "38";
+                vm.SweepStopDb = "44";
+                Layout(3);
+                window.SweepPage.StartSweep.Command.Execute(null);
+                Check(vm.IsRunning && vm.IsSweeping && vm.TrafficMode == RoleMode.Prbs, "从停止状态扫描未自动启动");
+            });
+            WaitFor(() => vm.IsSweeping && vm.SweepResults.Count == 1 && vm.SweepPercent > 28,
+                "直接启动扫描，首个测点完成");
+            dispatcher.Invoke(() =>
+            {
+                Check(vm.ChannelEnabled && vm.AwgnEnabled && vm.SnrDb == 40 && !vm.CanControlChannel &&
+                      !((ChannelView)window.ChannelWindow!.Page).NoiseSlider.IsEnabled,
+                    "测量期间未自动加噪或未锁定独立窗口的信道编辑");
+                Layout(3, 930, 610, "compact-sweeping");
+                vm.StopSweepCommand.Execute(null);
+            });
+            WaitFor(() => !vm.IsSweeping, "第二个测点进行中取消");
+            dispatcher.Invoke(() =>
+            {
+                Check(vm.IsRunning && vm.CanSubmit && !vm.ChannelEnabled && !vm.AwgnEnabled && vm.SnrDb == 5 &&
+                      vm.TrafficMode == RoleMode.Text && vm.SweepResults.Count == 1 && vm.SweepResults[0].TargetSnrDb == 38,
+                    "取消扫描后设置未恢复或记录了不完整的测点");
+                vm.StopCommand.Execute(null);
+            });
+            WaitFor(() => !vm.IsRunning, "自动开始的仿真可正常停止");
+            dispatcher.Invoke(() =>
+            {
                 window.Close();
                 Check(window.MonitorWindow == null && window.ChannelWindow == null, "主窗口关闭后独立窗口仍在运行");
                 Check(errors.GetStringBuilder().Length == 0, "WPF 数据绑定错误\n" + errors);

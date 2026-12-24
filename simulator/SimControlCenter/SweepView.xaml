@@ -70,7 +70,7 @@
                         <TextBlock Text="下行吞吐" Style="{StaticResource Heading}"/>
                         <TextBlock Text="●  应用流" Foreground="{StaticResource Blue}" VerticalAlignment="Center" Margin="16,0,12,0"/>
                         <TextBlock Text="●  PRBS 净荷" Foreground="{StaticResource Teal}" VerticalAlignment="Center"/>
-                        <TextBlock Text="{Binding SubmissionText}" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
+                        <TextBlock Text="{Binding SweepResultInfo}" ToolTip="{Binding SweepResultInfo}" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
                     </DockPanel>
                     <local:TracePlot x:Name="SweepPlot" Title="kbps" Unit="kbps" XUnit="dB" MarkPoints="True" EmptyText="开始扫描后显示吞吐与 SNR 的关系"/>
                 </DockPanel>

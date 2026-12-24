@@ -50,7 +50,7 @@ public sealed partial class MainViewModel
     private void ProfileChanged()
     {
         foreach (string property in new[] { nameof(PendingProfile), nameof(ProfilePreview),
-            nameof(ProfileSummary), nameof(ClockLabel), nameof(ProfileTip), nameof(ActiveRate) })
+            nameof(ProfileSummary), nameof(ClockLabel), nameof(ProfileTip), nameof(ActiveRate), nameof(SweepHint) })
             OnPropertyChanged(property);
         ApplyProfileCommand.RaiseCanExecuteChanged();
         RevertProfileCommand.RaiseCanExecuteChanged();

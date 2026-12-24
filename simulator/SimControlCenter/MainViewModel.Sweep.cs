@@ -47,6 +47,9 @@ public sealed partial class MainViewModel
     public string SweepStatus { get => _sweepStatus; private set => SetField(ref _sweepStatus, value); }
     public double SweepPercent { get => _sweepPercent; private set => SetField(ref _sweepPercent, value); }
     public bool SweepValid => ReadPlan(out _) == "";
+    public string SweepResultInfo => SweepResults.Count == 0 ? SubmissionText :
+        $"{(SweepResults[0].SampleClock ? "连续采样" : "快速回环")}  ·  {SweepResults[0].SampleRate / 1000.0:0.##} kHz" +
+        $"  ·  {SweepResults[0].Carriers} 载波  ·  PRBS 净荷 {SweepResults[0].PayloadBytes} B";
     public string SweepHint
     {
         get
@@ -55,10 +58,10 @@ public sealed partial class MainViewModel
             if (error != "") return error;
             if (Blackout) return "请先恢复线路。";
             if (HasActiveTransfers) return "文件传输结束后可开始扫描。";
-            if (IsSweeping) return "扫描期间暂停手动收发和信道调整，结束后恢复原设置。";
+            if (IsSweeping) return "扫描期间暂停手动收发和信道调整，结束后恢复原设置。取消只保留完整测点。";
             return $"{plan.Points} 个测点  ·  驻留共 {plan.Points * plan.Seconds:0.##} 秒  ·  " +
                 (TrafficMode == RoleMode.Stress ? "使用双向压测，记录下行结果" : "自动使用下行 PRBS") +
-                "，结束后恢复原设置。";
+                "，结束后恢复原设置。" + (PendingProfile ? "  连接设置有未应用的更改，将使用当前连接。" : "");
         }
     }
 
@@ -95,12 +98,15 @@ public sealed partial class MainViewModel
         _sweepCts = cancel;
         var ct = cancel.Token;
         SweepPercent = 0;
-        SweepStatus = "等待双端连接和首帧 PRBS…";
+        int measured = 0;
+        SweepStatus = "预热中  ·  暂停白噪声，等待建链与首帧 PRBS…";
         SweepChanged();
         NotifyAvailability();
         try
         {
             long initial = sim.Lower?.GetSnapshot().Prbs.FramesReceived ?? 0;
+            // 避免上一次手动设置的低 SNR 使本次扫描在握手阶段永久收不到数据。
+            AwgnEnabled = false;
             if (!PrbsActive) TrafficMode = RoleMode.Prbs;
             long deadline = Environment.TickCount64 + 20000;
             while (true)
@@ -117,15 +123,13 @@ public sealed partial class MainViewModel
 
             var upper = sim.Upper!;
             var lower = sim.Lower!;
-            SweepResults.Clear();
-            ExportCsvCommand.RaiseCanExecuteChanged();
-            ChannelEnabled = AwgnEnabled = true;
             Inform($"开始 SNR 扫描，共 {plan.Points} 档，每档 {plan.Seconds} 秒。");
             for (int i = 0; i < plan.Points; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 double target = Math.Round(plan.Start + i * plan.Step, 2);
                 SnrDb = target;
+                if (i == 0) ChannelEnabled = AwgnEnabled = true;
                 SweepStatus = $"测点 {i + 1} / {plan.Points}   ·   {target:0.##} dB";
                 long clips = sim.Channel.GetSnapshot().DlClippedSamples;
                 var d0 = lower.GetSnapshot();
@@ -141,8 +145,12 @@ public sealed partial class MainViewModel
                     SweepPercent = 100.0 * (i + Math.Min(1, fraction)) / plan.Points;
                 } while (fraction < 1);
                 ct.ThrowIfCancellationRequested();
-                SweepResults.Add(SweepRow.Measure(target, u0, d0, upper.GetSnapshot(), d1, sim,
-                    sim.Channel.GetSnapshot().DlClippedSamples - clips));
+                var row = SweepRow.Measure(target, u0, d0, upper.GetSnapshot(), d1, sim,
+                    sim.Channel.GetSnapshot().DlClippedSamples - clips);
+                // 等首个测点完成后再替换旧结果，预热或首档中途取消不会清空记录。
+                if (measured == 0) SweepResults.Clear();
+                SweepResults.Add(row);
+                if (++measured == 1) OnPropertyChanged(nameof(SweepResultInfo));
                 ExportCsvCommand.RaiseCanExecuteChanged();
             }
             SweepStatus = $"扫描完成  ·  {SweepResults.Count} 个测点";
@@ -150,7 +158,9 @@ public sealed partial class MainViewModel
         }
         catch (OperationCanceledException)
         {
-            SweepStatus = $"扫描已取消  ·  保留 {SweepResults.Count} 个完整测点";
+            SweepStatus = measured == 0 && SweepResults.Count > 0
+                ? $"扫描已取消  ·  保留上次的 {SweepResults.Count} 个测点"
+                : $"扫描已取消  ·  保留 {measured} 个完整测点";
             Inform(SweepStatus);
         }
         catch (Exception ex)
