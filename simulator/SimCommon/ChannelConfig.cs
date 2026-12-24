@@ -1,7 +1,7 @@
 /*
  * ChannelConfig.cs - 信道损伤模型配置
  *
- * 描述中间件对承载信号流(下行 9001 / 上行 9003)施加的物理层损伤参数。
+ * 描述内存信道对双向基带采样施加的物理层损伤参数。
  * 所有字段可由 GUI 实时调整；ChannelModel 在每个数据块开始时读取（允许良性竞争）。
  * 多径抽头以 volatile 引用整体替换，保证读取原子性。
  */
@@ -41,6 +41,12 @@ public sealed class ChannelConfig
     public bool AwgnEnabled { get; set; } = true;
     /// <summary>目标信噪比 (dB)，作用于原始采样率。&gt;= 60 视为无噪声。</summary>
     public double SnrDb { get; set; } = 30.0;
+
+    /// <summary>接收端有符号 PCM 量化位数，0 表示浮点直通。</summary>
+    public int AdcBits { get; set; }
+
+    /// <summary>量化前线性增益，只在启用 ADC 时生效。</summary>
+    public int AdcGain { get; set; } = 1;
 
     /* ===== 幅度失真 / 增益 ===== */
     public bool DistortionEnabled { get; set; } = false;

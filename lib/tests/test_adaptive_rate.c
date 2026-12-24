@@ -9,6 +9,7 @@
 #include "atcp/config.h"
 #include "modulation/channel_est.h"
 #include "modulation/qam.h"
+#include "link/frame.h"
 
 static int g_pass = 0, g_fail = 0;
 #define TEST_ASSERT(cond, msg) do { \
@@ -16,27 +17,24 @@ static int g_pass = 0, g_fail = 0;
     else { g_fail++; printf("FAIL: %s (line %d): %s\n", __FILE__, __LINE__, msg); } \
 } while(0)
 
-/* SNR->QAM映射（与atcp.c中一致） */
-static int snr_to_qam(float snr_db, float margin)
-{
-    float eff = snr_db - margin;
-    if (eff >= 25.0f) return 256;
-    if (eff >= 18.0f) return 64;
-    if (eff >= 12.0f) return 16;
-    return 4;
-}
-
 int main(void)
 {
-    printf("--- Test 1: SNR to QAM mapping ---\n");
+    printf("--- Test 1: production rate selection ---\n");
     {
-        float margin = 3.0f;
-        TEST_ASSERT(snr_to_qam(30.0f, margin) == 256, "SNR=30 should map to QAM-256");
-        TEST_ASSERT(snr_to_qam(28.0f, margin) == 256, "SNR=28 should map to QAM-256");
-        TEST_ASSERT(snr_to_qam(22.0f, margin) == 64,  "SNR=22 should map to QAM-64");
-        TEST_ASSERT(snr_to_qam(15.0f, margin) == 16,  "SNR=15 should map to QAM-16");
-        TEST_ASSERT(snr_to_qam(8.0f, margin) == 4,    "SNR=8 should map to QPSK");
-        TEST_ASSERT(snr_to_qam(3.0f, margin) == 4,    "SNR=3 should map to QPSK");
+        atcp_config_t cfg = atcp_config_default();
+        TEST_ASSERT(atcp_rate_select(&cfg, 13, 1024, 3) == 4, "robust low SNR");
+        TEST_ASSERT(atcp_rate_select(&cfg, 17, 1024, 3) == 16, "moderate SNR");
+        TEST_ASSERT(atcp_rate_select(&cfg, 24, 1024, 3) == 64, "64 QAM");
+        TEST_ASSERT(atcp_rate_select(&cfg, 40, 1024, 3) == 256, "skip equal-cost 512 and 1024");
+        TEST_ASSERT(atcp_rate_select(&cfg, 60, 1024, 1) == 64, "one word at 199 carriers");
+        TEST_ASSERT(atcp_rate_select(&cfg, 60, 4096, 3) == 2048, "experimental equal-cost 4096");
+        TEST_ASSERT(atcp_rate_for_payload(&cfg, 256, 1, 196) == 64, "one word uses two symbols");
+        TEST_ASSERT(atcp_rate_for_payload(&cfg, 256, 1, 32) == 16, "shortened data");
+        cfg.sub_high = 205;
+        TEST_ASSERT(atcp_rate_select(&cfg, 40, 1024, 3) == 1024, "204 carriers enable 1024");
+        TEST_ASSERT(atcp_rate_select(&cfg, 40, 256, 3) == 256, "peer cap");
+        cfg.snr_margin_db = 10;
+        TEST_ASSERT(atcp_rate_select(&cfg, 20, 1024, 3) == 4, "configured margin");
     }
 
     printf("--- Test 2: Channel SNR estimation (perfect channel) ---\n");
@@ -88,7 +86,9 @@ int main(void)
         }
         H[3].re = 5.0f; /* 尖峰 */
 
-        atcp_channel_smooth(H, n_subs, 3);
+        atcp_complex_t scratch[8];
+        TEST_ASSERT(atcp_channel_smooth(H, n_subs, 3, H) == ATCP_ERR_INVALID_PARAM, "reject alias");
+        TEST_ASSERT(atcp_channel_smooth(H, n_subs, 3, scratch) == ATCP_OK, "smoothing scratch");
         /* 平滑后尖峰应该被削减 */
         TEST_ASSERT(H[3].re < 5.0f, "smoothing should reduce spike");
         TEST_ASSERT(H[3].re > 1.0f, "smoothing should keep elevated value");
@@ -96,7 +96,6 @@ int main(void)
 
     printf("--- Test 5: QAM table initialization ---\n");
     {
-        atcp_qam_init_tables();
 
         /* 验证QPSK调制/解调一致性 */
         uint8_t bits_in[4] = {0, 0, 1, 1};

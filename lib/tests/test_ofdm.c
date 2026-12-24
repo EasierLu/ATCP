@@ -113,5 +113,41 @@ int main(void)
         free(time_buf);
     }
 
+    /* Direct use of shared bins across different FFT sizes and carrier edges.
+     * Check the time samples independently using one known complex tone. */
+    {
+        const int sizes[] = { 1024, 64, 512, 128, 256 };
+        float wave[ATCP_OFDM_MAX_SAMPLES];
+        for (int i = 0; i < 5; i++) {
+            cfg.n_fft = sizes[i];
+            cfg.cp_len = cfg.n_fft;
+            cfg.sub_low = i & 1 ? 1 : 9;
+            cfg.sub_high = i & 1 ? cfg.n_fft / 2 - 1 : cfg.n_fft / 2 - 3;
+            int subs = atcp_ofdm_num_subcarriers(&cfg);
+            int bin = i & 1 ? cfg.sub_low : cfg.sub_high;
+            int samples = 0;
+            atcp_complex_t *scratch = NULL;
+            atcp_complex_t *bins = atcp_ofdm_bins(&cfg, &scratch);
+            TEST_ASSERT(bins && scratch && bins + subs <= scratch, "positive and mirror areas separate");
+            if (!bins || !scratch) return 1;
+            memset(scratch, 0xFF, (size_t)subs * sizeof(*scratch));
+            memset(bins, 0, (size_t)subs * sizeof(*bins));
+            bins[bin - cfg.sub_low].re = 1;
+            bins[bin - cfg.sub_low].im = -0.5f;
+            TEST_ASSERT(atcp_ofdm_modulate(bins, subs, &cfg, wave, &samples) == ATCP_OK &&
+                        samples == 2 * cfg.n_fft, "direct modulation with full CP");
+            for (int t = 0; t < samples; t++) {
+                double phase = 6.283185307179586 * bin * t / cfg.n_fft;
+                double expected = (2 * cos(phase) + sin(phase)) / cfg.n_fft;
+                TEST_ASSERT(fabs(wave[t] - expected) < 1e-6, "time-domain reference");
+            }
+            TEST_ASSERT(atcp_ofdm_demodulate(wave, &cfg, bins, subs) == ATCP_OK, "direct demodulation");
+            TEST_ASSERT(fabsf(bins[bin - cfg.sub_low].re - 1) < 1e-5f &&
+                        fabsf(bins[bin - cfg.sub_low].im + 0.5f) < 1e-5f, "recovered bin");
+        }
+        cfg.sub_high = cfg.n_fft / 2;
+        TEST_ASSERT(!atcp_ofdm_bins(&cfg, NULL) && !atcp_ofdm_bins(NULL, NULL), "invalid work area");
+    }
+
     TEST_SUMMARY();
 }

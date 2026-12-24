@@ -18,4 +18,11 @@ atcp_status_t atcp_sfo_compensate(atcp_complex_t *freq_symbols, int n_subs,
                               float sfo_ppm, int symbol_idx,
                               int sub_low, int n_fft, int cp_len);
 
+/* 相邻两个独立信道观测的线性相位斜率，单位为每子载波弧度。 */
+float atcp_sfo_fit(const atcp_complex_t *first, const atcp_complex_t *second, int subs, int sub_low);
+void atcp_sfo_rotate(atcp_complex_t *symbols, int subs, int sub_low, float slope);
+
+/* FFT 窗内二阶分数延迟补偿，n 为二次幂，rate 为每采样的相对步进误差。 */
+atcp_status_t atcp_sfo_resample_fft(const float *samples, int n, float rate, atcp_complex_t *out);
+
 #endif

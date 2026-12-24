@@ -9,7 +9,7 @@
  */
 
 using System;
-using System.Collections.Generic;
+using System.Buffers.Binary;
 using System.Numerics;
 
 namespace SimCommon;
@@ -55,9 +55,11 @@ public sealed class Prbs
     }
 
     /// <summary>填充一段字节（每字节 8 比特，MSB 优先）。</summary>
-    public void FillBytes(byte[] buf, int len)
+    public void FillBytes(byte[] buf, int len) => FillBytes(buf.AsSpan(0, len));
+
+    internal void FillBytes(Span<byte> buf)
     {
-        for (int i = 0; i < len; i++)
+        for (int i = 0; i < buf.Length; i++)
         {
             int v = 0;
             for (int b = 0; b < 8; b++) v = (v << 1) | NextBit();
@@ -70,7 +72,10 @@ public sealed class Prbs
 public readonly record struct PrbsSnapshot(
     long FramesSent, long FramesReceived, long SeqGaps,
     long BitsChecked, long BitErrors,
-    long BytesReceived, double DeliveredBer);
+    long BytesReceived, double DeliveredBer)
+{
+    public long RepeatedOrLate { get; init; }
+}
 
 /// <summary>
 /// PRBS 端到端测试器：封装发送端载荷生成与接收端解析/校验。
@@ -85,102 +90,120 @@ public sealed class PrbsTester
     public int Order { get; }
     public int PayloadBytes { get; }
 
-    // 发送端
-    private uint _txSeq;
-
-    // 接收端
-    private readonly List<byte> _rx = new(4096);
-    private long _framesSent, _framesReceived, _seqGaps;
+    private readonly Prbs _generator;
+    private readonly byte[] _expected;
+    private readonly byte[] _rx;
+    private int _filled;
+    private uint _txSeq, _nextRx;
+    private long _framesSent, _framesReceived, _seqGaps, _late;
     private long _bitsChecked, _bitErrors, _bytesReceived;
-    private long _lastSeq = -1;
     private readonly object _lock = new();
 
     public PrbsTester(int order = 15, int payloadBytes = 256)
     {
-        Order = order;
+        if (payloadBytes > 8192 - HeaderLen) throw new ArgumentOutOfRangeException(nameof(payloadBytes));
+        _generator = new Prbs(order);
+        Order = _generator.Order;
         PayloadBytes = Math.Max(16, payloadBytes);
+        _expected = new byte[PayloadBytes];
+        _rx = new byte[HeaderLen + PayloadBytes];
     }
 
-    /// <summary>由序号派生确定性载荷（收发两端一致）。</summary>
-    private void GeneratePayload(uint seq, byte[] dst)
+    private void GeneratePayload(uint seq, Span<byte> dst)
     {
-        uint seed = (seq * 2654435761u) | 1u;
-        var g = new Prbs(Order, seed);
-        g.FillBytes(dst, PayloadBytes);
+        _generator.Reset(unchecked(seq * 2654435761u) | 1u);
+        _generator.FillBytes(dst);
     }
 
-    /// <summary>构造下一帧待发送数据。</summary>
-    public byte[] BuildFrame()
+    private void WriteFrame(Span<byte> frame)
     {
-        uint seq;
-        lock (_lock) { seq = _txSeq++; _framesSent++; }
-
-        var frame = new byte[HeaderLen + PayloadBytes];
         frame[0] = Magic0;
         frame[1] = Magic1;
-        frame[2] = (byte)(seq & 0xFF);
-        frame[3] = (byte)((seq >> 8) & 0xFF);
-        frame[4] = (byte)((seq >> 16) & 0xFF);
-        frame[5] = (byte)((seq >> 24) & 0xFF);
-        frame[6] = (byte)(PayloadBytes & 0xFF);
-        frame[7] = (byte)((PayloadBytes >> 8) & 0xFF);
-        var payload = new byte[PayloadBytes];
-        GeneratePayload(seq, payload);
-        Array.Copy(payload, 0, frame, HeaderLen, PayloadBytes);
-        return frame;
+        BinaryPrimitives.WriteUInt32LittleEndian(frame[2..], _txSeq);
+        BinaryPrimitives.WriteUInt16LittleEndian(frame[6..], (ushort)PayloadBytes);
+        GeneratePayload(_txSeq, frame[HeaderLen..]);
     }
 
-    /// <summary>喂入接收到的字节，解析并校验完整帧。</summary>
-    public void Feed(byte[] data, int n)
+    /// <summary>独立使用时构造一帧并计为已发送。</summary>
+    public byte[] BuildFrame()
     {
         lock (_lock)
         {
-            for (int i = 0; i < n; i++) _rx.Add(data[i]);
-            _bytesReceived += n;
-            ParseFrames();
+            var frame = new byte[HeaderLen + PayloadBytes];
+            WriteFrame(frame);
+            _txSeq = unchecked(_txSeq + 1);
+            _framesSent++;
+            return frame;
         }
     }
 
-    private void ParseFrames()
+    // 引擎遇忙时保留待发帧，只有原生发送槽接受后才推进序号。
+    internal int FrameSize => HeaderLen + PayloadBytes;
+
+    internal void PrepareFrame(byte[] frame)
     {
-        int pos = 0;
-        var expected = new byte[PayloadBytes];
+        lock (_lock) WriteFrame(frame);
+    }
 
-        while (true)
+    internal void Submitted()
+    {
+        lock (_lock)
         {
-            // 寻找 magic
-            while (pos + 1 < _rx.Count && !(_rx[pos] == Magic0 && _rx[pos + 1] == Magic1))
-                pos++;
-
-            if (pos + HeaderLen > _rx.Count) break;   // 头不完整
-
-            uint seq = (uint)(_rx[pos + 2] | (_rx[pos + 3] << 8) | (_rx[pos + 4] << 16) | (_rx[pos + 5] << 24));
-            int len = _rx[pos + 6] | (_rx[pos + 7] << 8);
-            if (len != PayloadBytes) { pos++; continue; }  // 载荷长度不符，跳过（重新找 magic）
-
-            if (pos + HeaderLen + len > _rx.Count) break;  // 载荷不完整，等待更多
-
-            // 校验
-            GeneratePayload(seq, expected);
-            long errBits = 0;
-            for (int k = 0; k < len; k++)
-            {
-                int diff = _rx[pos + HeaderLen + k] ^ expected[k];
-                errBits += BitOperations.PopCount((uint)(byte)diff);
-            }
-            _bitsChecked += (long)len * 8;
-            _bitErrors += errBits;
-            _framesReceived++;
-
-            if (_lastSeq >= 0 && seq > (uint)_lastSeq + 1)
-                _seqGaps += seq - (uint)_lastSeq - 1;
-            _lastSeq = seq;
-
-            pos += HeaderLen + len;
+            _txSeq = unchecked(_txSeq + 1);
+            _framesSent++;
         }
+    }
 
-        // 移除已处理字节
-        if (pos > 0) _rx.RemoveRange(0, pos);
+    public void Feed(byte[] data, int n) => FeedAndCount(data.AsSpan(0, n));
+
+    internal int FeedAndCount(ReadOnlySpan<byte> data)
+    {
+        lock (_lock)
+        {
+            int count = 0;
+            _bytesReceived += data.Length;
+            while (!data.IsEmpty)
+            {
+                int need = _filled < HeaderLen ? HeaderLen : _rx.Length;
+                int n = Math.Min(data.Length, need - _filled);
+                data[..n].CopyTo(_rx.AsSpan(_filled));
+                _filled += n;
+                data = data[n..];
+                if (_filled == HeaderLen && (_rx[0] != Magic0 || _rx[1] != Magic1 ||
+                    BinaryPrimitives.ReadUInt16LittleEndian(_rx.AsSpan(6)) != PayloadBytes))
+                {
+                    // 只在无效头内找下一个可能的起点，保留跨读操作的半个头。
+                    int skip = 1;
+                    while (skip < HeaderLen && _rx[skip] != Magic0) skip++;
+                    _filled -= skip;
+                    _rx.AsSpan(skip, _filled).CopyTo(_rx);
+                }
+                if (_filled != _rx.Length) continue;
+                uint seq = BinaryPrimitives.ReadUInt32LittleEndian(_rx.AsSpan(2));
+                GeneratePayload(seq, _expected);
+                for (int k = 0; k < PayloadBytes; k++)
+                    _bitErrors += BitOperations.PopCount((uint)(_rx[HeaderLen + k] ^ _expected[k]));
+                _bitsChecked += PayloadBytes * 8;
+                _framesReceived++;
+                // 在半个序号空间内判断先后，回绕、迟到和重复不会产生巨大的假缺口。
+                uint gap = unchecked(seq - _nextRx);
+                if (gap <= int.MaxValue)
+                {
+                    _seqGaps += gap;
+                    _nextRx = unchecked(seq + 1);
+                }
+                else _late++;
+                _filled = 0;
+                count++;
+            }
+            return count;
+        }
+    }
+
+    /// <summary>断线时丢弃旧会话的半帧，保留累计计数与序号。</summary>
+    public void DiscardPartial()
+    {
+        lock (_lock) _filled = 0;
     }
 
     public PrbsSnapshot Snapshot()
@@ -189,7 +212,7 @@ public sealed class PrbsTester
         {
             double ber = _bitsChecked > 0 ? (double)_bitErrors / _bitsChecked : 0.0;
             return new PrbsSnapshot(_framesSent, _framesReceived, _seqGaps,
-                _bitsChecked, _bitErrors, _bytesReceived, ber);
+                _bitsChecked, _bitErrors, _bytesReceived, ber) { RepeatedOrLate = _late };
         }
     }
 
@@ -197,10 +220,10 @@ public sealed class PrbsTester
     {
         lock (_lock)
         {
-            _txSeq = 0; _rx.Clear();
-            _framesSent = _framesReceived = _seqGaps = 0;
+            _txSeq = _nextRx = 0;
+            _filled = 0;
+            _framesSent = _framesReceived = _seqGaps = _late = 0;
             _bitsChecked = _bitErrors = _bytesReceived = 0;
-            _lastSeq = -1;
         }
     }
 }

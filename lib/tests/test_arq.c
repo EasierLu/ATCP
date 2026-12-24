@@ -129,13 +129,13 @@ int main(void)
         int n_retx;
 
         n_retx = atcp_arq_sender_check_timeout(&sender, 500, retx, ATCP_ARQ_MAX_WINDOW);
-        /* 第1次超时 */
+        TEST_ASSERT(n_retx == 4, "first timeout covers all outstanding blocks");
 
         n_retx = atcp_arq_sender_check_timeout(&sender, 1000, retx, ATCP_ARQ_MAX_WINDOW);
-        /* 第2次超时 */
+        TEST_ASSERT(n_retx == 4, "shrinking window keeps outstanding blocks");
 
         n_retx = atcp_arq_sender_check_timeout(&sender, 1500, retx, ATCP_ARQ_MAX_WINDOW);
-        /* 第3次超时: 连续miss达到max_ack_miss=3, 窗口应缩小 */
+        TEST_ASSERT(n_retx == 4, "third timeout still covers all outstanding blocks");
 
         TEST_ASSERT(sender.window_size <= 2,
                     "window should shrink after max_ack_miss timeouts");

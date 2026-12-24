@@ -1,69 +1,57 @@
 #ifndef ATCP_HANDSHAKE_H
 #define ATCP_HANDSHAKE_H
-#include "../../include/atcp/types.h"
 #include "../../include/atcp/config.h"
 
-/* 握手阶段 */
+/* 每一步重复同一份本端能力，由帧头 seq 标识步骤。 */
+#define ATCP_HS_MSG_SIZE 36
+
 typedef enum {
-    ATCP_HS_IDLE = 0,
-    ATCP_HS_PHASE1_SENT,      /* 发起方已发Phase1 */
-    ATCP_HS_PHASE1_RECEIVED,  /* 响应方已收Phase1 */
-    ATCP_HS_PHASE2_SENT,
-    ATCP_HS_PHASE2_RECEIVED,
-    ATCP_HS_PHASE3_TESTING,   /* 链路质量测试中 */
-    ATCP_HS_PHASE3_DONE,
-    ATCP_HS_PHASE4_SENT,
-    ATCP_HS_PHASE4_RECEIVED,
-    ATCP_HS_CONNECTED,
-    ATCP_HS_FAILED,
-} atcp_handshake_state_t;
+    ATCP_HS_HELLO = 0,
+    ATCP_HS_CHALLENGE,
+    ATCP_HS_CONFIRM,
+    ATCP_HS_READY
+} atcp_hs_step_t;
 
-/* 握手协商参数 */
 typedef struct {
-    int sample_rate;
-    int qam_order;
-    int n_fft;
-    int cp_len;
-    int sub_low;
-    int sub_high;
-    int rs_nsym;
-} atcp_handshake_params_t;
+    uint32_t id, echo;
+    uint16_t supported, required;
+    int initial_order, max_order, max_words, pilot_interval;
+} atcp_hs_caps_t;
 
-/* 握手上下文 */
+typedef enum {
+    ATCP_HS_WAIT_HELLO,
+    ATCP_HS_WAIT_CHALLENGE,
+    ATCP_HS_WAIT_CONFIRM,
+    ATCP_HS_WAIT_READY,
+    ATCP_HS_ESTABLISHED
+} atcp_hs_state_t;
+
 typedef struct {
-    atcp_handshake_state_t state;
-    atcp_handshake_params_t local_caps;   /* 本地能力 */
-    atcp_handshake_params_t remote_caps;  /* 对端能力 */
-    atcp_handshake_params_t negotiated;   /* 协商结果 */
-    int retry_count;
-    int max_retries;
-    float measured_ber;
-    float measured_loss_rate;
+    atcp_hs_state_t state;
+    atcp_bool_t initiator;
+    uint32_t id;
+    atcp_hs_caps_t peer;
+    /* 响应端保留当前会话，直至新请求正确回显独立的询问标识。 */
+    uint32_t candidate_id;
+    atcp_hs_caps_t candidate;
 } atcp_handshake_t;
 
-/* 初始化握手上下文 */
-void atcp_handshake_init(atcp_handshake_t *hs, const atcp_config_t *cfg);
+typedef enum {
+    ATCP_HS_IGNORE,
+    ATCP_HS_SEND,
+    ATCP_HS_PROBE,
+    ATCP_HS_OPEN,
+    ATCP_HS_REPLACE
+} atcp_hs_action_t;
 
-/* 发起方：生成Phase1消息（QPSK低速）
- * msg_out: 输出协商参数字节流, msg_len: 输出长度 */
-atcp_status_t atcp_handshake_initiate(atcp_handshake_t *hs, uint8_t *msg_out, int *msg_len);
-
-/* 处理收到的握手消息，生成响应
- * msg_in: 收到的消息, msg_out: 响应消息 */
-atcp_status_t atcp_handshake_process(atcp_handshake_t *hs,
-                                 const uint8_t *msg_in, int msg_in_len,
-                                 uint8_t *msg_out, int *msg_out_len);
-
-/* 输入链路质量测试结果（Phase3） */
-atcp_status_t atcp_handshake_report_quality(atcp_handshake_t *hs, float ber, float loss_rate);
-
-/* 获取当前握手状态 */
-atcp_handshake_state_t atcp_handshake_get_state(const atcp_handshake_t *hs);
-
-/* 获取协商后的配置（仅在CONNECTED状态有效） */
-atcp_status_t atcp_handshake_get_config(const atcp_handshake_t *hs, atcp_config_t *cfg_out);
-
-/* 自动降级：将QAM阶数降一级 */
-atcp_bool_t atcp_handshake_downgrade(atcp_handshake_t *hs);
+void atcp_handshake_init(atcp_handshake_t *hs, atcp_bool_t initiator, uint32_t id);
+atcp_status_t atcp_handshake_encode(const atcp_config_t *cfg, uint32_t id, uint32_t echo,
+                                    uint8_t *msg);
+atcp_status_t atcp_handshake_decode(const atcp_config_t *cfg, const uint8_t *msg, int len,
+                                    atcp_hs_caps_t *peer);
+atcp_status_t atcp_handshake_process(atcp_handshake_t *hs, uint16_t step, const atcp_hs_caps_t *peer,
+                                     uint32_t probe_id, float snr_db, atcp_hs_action_t *action);
+atcp_hs_step_t atcp_handshake_reply(const atcp_handshake_t *hs);
+uint32_t atcp_hs_session_id(uint32_t initiator, uint32_t responder);
 
 #endif

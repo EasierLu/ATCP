@@ -3,6 +3,14 @@
 #include "../../include/atcp/types.h"
 #include "../../include/atcp/config.h"
 
+typedef enum {
+    ATCP_FRAME_DATA = 1,
+    ATCP_FRAME_ACK,
+    ATCP_FRAME_HANDSHAKE,
+    ATCP_FRAME_HEARTBEAT,
+    ATCP_FRAME_RATE_CHANGE
+} atcp_frame_type_t;
+
 /* 帧头结构（10字节） */
 typedef struct {
     uint8_t type;        /* atcp_frame_type_t */
@@ -13,36 +21,55 @@ typedef struct {
 } atcp_frame_header_t;
 
 #define ATCP_FRAME_HEADER_SIZE 10
+#define ATCP_CODEWORD_BYTES 255
+#define ATCP_MAX_CODEWORDS 3
+#define ATCP_FLAG_WINDOW_PROBE 0x08
+#define ATCP_FLAG_RATE_VALID   0x80  /* ACK 位 2..0 为建议阶数 */
+#define ATCP_FLAG_DATA_ACK     0x80  /* DATA 净荷以三字节 ACK 开头 */
+#define ATCP_FLAG_DATA_RATE    0x08  /* DATA 位 6..4 为建议阶数 */
 
-/* 帧头标志位 */
-#define ATCP_FLAG_STREAM_MODE  0x01  /* 连续流模式 */
-#define ATCP_FLAG_LAST_BLOCK   0x02  /* 最后一个数据块 */
-#define ATCP_FLAG_NACK_ONLY    0x04  /* NACK-only模式 */
+#define ATCP_FLAG_LAST_BLOCK   0x02  /* 本次提交的最后一个数据块 */
+#define ATCP_SIGNAL_HANDSHAKE 0x3f  /* 最高两位为 0，与数据帧区分 */
 
-/* 序列化帧头到字节数组（大端序） */
-atcp_status_t atcp_frame_header_serialize(const atcp_frame_header_t *header, uint8_t *buf);
-
-/* 从字节数组反序列化帧头 */
-atcp_status_t atcp_frame_header_deserialize(const uint8_t *buf, atcp_frame_header_t *header);
-
-/* 构建完整帧payload（帧头 + 用户数据），输出用于后续RS编码的字节流
- * payload_out = [header_bytes(10)] + [user_data(len)]
- * payload_out_size 为 payload_out 缓冲区总大小，防止溢出
- * 返回总长度 */
-atcp_status_t atcp_frame_build_payload(atcp_frame_type_t type, uint16_t seq,
-                                   const uint8_t *data, uint16_t data_len,
-                                   uint8_t flags, uint8_t *payload_out,
-                                   int payload_out_size, int *payload_len);
-
-/* 解析帧payload，提取帧头和用户数据 */
-atcp_status_t atcp_frame_parse_payload(const uint8_t *payload, int payload_len,
-                                   atcp_frame_header_t *header, uint8_t *data_out, int *data_len);
+/* CRC 覆盖帧头前六字节和正文，会话标识参与初值，握手使用 session=0。 */
+atcp_status_t atcp_frame_build_session(uint32_t session, atcp_frame_type_t type, uint16_t seq,
+                                       const uint8_t *data, uint16_t data_len, uint8_t flags,
+                                       uint8_t *payload_out, int payload_out_size, int *payload_len);
+atcp_status_t atcp_frame_parse_session(uint32_t session, const uint8_t *payload, int payload_len,
+                                       atcp_frame_header_t *header);
 
 /* 计算数据在给定配置下需要多少个OFDM符号
  * 输入为RS编码后的总字节数 */
 int atcp_frame_calc_ofdm_symbols(int coded_bytes, const atcp_config_t *cfg);
 
-/* 判断应使用哪种传输模式 */
-atcp_tx_mode_t atcp_frame_select_mode(int data_len);
+/* 信令中已有长度或调制信息，两端从同一份规则推导容量和导频位置。 */
+typedef enum {
+    ATCP_BURST_HANDSHAKE,
+    ATCP_BURST_CONTROL,
+    ATCP_BURST_DATA
+} atcp_burst_kind_t;
+
+typedef struct {
+    atcp_burst_kind_t kind;
+    int order;
+    int words;
+    int bytes_per_word;
+    int data_symbols;
+    int pilots;
+    uint8_t signal;
+} atcp_frame_plan_t;
+
+int atcp_frame_capacity(const atcp_config_t *cfg);
+int atcp_frame_word_limit(const atcp_config_t *cfg, int order, int max_words);
+atcp_status_t atcp_frame_plan(const atcp_config_t *cfg, atcp_burst_kind_t kind,
+                              int order, int words, int data_len, int pilot_interval,
+                              atcp_frame_plan_t *out);
+atcp_status_t atcp_frame_plan_decode(const atcp_config_t *cfg, uint8_t signal,
+                                     int max_order, int max_words, int pilot_interval,
+                                     atcp_frame_plan_t *out);
+
+/* 根据实测 SNR 和整帧占用选择最低等速档。 */
+int atcp_rate_select(const atcp_config_t *cfg, float snr, int max_order, int max_words);
+int atcp_rate_for_payload(const atcp_config_t *cfg, int order, int words, int data_len);
 
 #endif

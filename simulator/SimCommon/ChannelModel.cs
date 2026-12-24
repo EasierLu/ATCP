@@ -2,7 +2,7 @@
  * ChannelModel.cs - 物理层信道损伤模型
  *
  * 对一路实数音频流施加可配置的信道损伤，用于替代真实音频线缆/无线信道。
- * 每个传输方向(下行 9001 / 上行 9003)应各自持有一个实例（独立维护滤波器/衰落/抖动状态）。
+ * 每个传输方向应各自持有一个实例（独立维护滤波器/衰落/抖动状态）。
  *
  * 处理链（连续型损伤工作在过采样率，AWGN 作用于原始采样率）：
  *   上采样 → AGC(移植自 agc.c) → 幅度失真(tanh 软饱和) → 多径 FIR(时延扩展/频率选择性)
@@ -20,7 +20,9 @@ namespace SimCommon;
 public sealed class ChannelModel
 {
     private readonly ChannelConfig _cfg;
-    private readonly Random _rng;
+    private readonly Gaussian _fade, _timing, _noise;
+    private double[] _work = [];
+    private double[] _history = [];
 
     // ---- AGC 状态（对应 agc.c 的峰值攻击/释放） ----
     private double _agcPeak;
@@ -43,10 +45,6 @@ public sealed class ChannelModel
     private readonly double[] _jitterTail = new double[JitterPad];
     private const int JitterPad = 4;
 
-    // ---- Box-Muller 缓存 ----
-    private double _gaussSpare;
-    private bool _hasSpare;
-
     // ---- 信号功率 EMA（用于 AWGN） ----
     private double _sigPowerEma;
 
@@ -63,20 +61,35 @@ public sealed class ChannelModel
     public ChannelModel(ChannelConfig cfg, int seed)
     {
         _cfg = cfg ?? throw new ArgumentNullException(nameof(cfg));
-        _rng = new Random(seed);
+        _noise = new(seed);
+        _timing = new(seed ^ 0x2160);
+        _fade = new(seed ^ 0x70ab);
     }
 
-    /// <summary>标准正态随机数（Box-Muller）。</summary>
-    private double NextGaussian()
+    // 分开随机流，改变回调块长时，各类损伤仍作用在相同的采样点。
+    private sealed class Gaussian(int seed)
     {
-        if (_hasSpare) { _hasSpare = false; return _gaussSpare; }
-        double u1, u2;
-        do { u1 = _rng.NextDouble(); } while (u1 <= 1e-12);
-        u2 = _rng.NextDouble();
-        double mag = Math.Sqrt(-2.0 * Math.Log(u1));
-        _gaussSpare = mag * Math.Sin(2.0 * Math.PI * u2);
-        _hasSpare = true;
-        return mag * Math.Cos(2.0 * Math.PI * u2);
+        private readonly Random _rng = new(seed);
+        private double _spare;
+        private bool _hasSpare;
+
+        public double Next()
+        {
+            if (_hasSpare) { _hasSpare = false; return _spare; }
+            double u1;
+            do { u1 = _rng.NextDouble(); } while (u1 <= 1e-12);
+            double angle = 2.0 * Math.PI * _rng.NextDouble();
+            double mag = Math.Sqrt(-2.0 * Math.Log(u1));
+            _spare = mag * Math.Sin(angle);
+            _hasSpare = true;
+            return mag * Math.Cos(angle);
+        }
+    }
+
+    private static double[] Reserve(ref double[] buffer, int n)
+    {
+        if (buffer.Length < n) buffer = new double[n];
+        return buffer;
     }
 
     private static double Clamp(double v, double lo, double hi) => v < lo ? lo : (v > hi ? hi : v);
@@ -86,14 +99,22 @@ public sealed class ChannelModel
     /// </summary>
     public float[] Process(float[] input, int n)
     {
-        if (n <= 0) return Array.Empty<float>();
+        if (n < 0 || n > input.Length) throw new ArgumentOutOfRangeException(nameof(n));
+        var result = new float[n];
+        ProcessInto(input, n, result);
+        return result;
+    }
 
-        // 直通：未启用信道
+    public void ProcessInto(float[] input, int n, float[] result)
+    {
+        if (n < 0 || n > input.Length || n > result.Length) throw new ArgumentOutOfRangeException(nameof(n));
+        if (n == 0) return;
         if (!_cfg.Enabled)
         {
-            var passthrough = new float[n];
-            Array.Copy(input, passthrough, n);
-            return passthrough;
+            if (!ReferenceEquals(result, input)) Array.Copy(input, result, n);
+            LastAppliedSnrDb = double.PositiveInfinity;
+            LastNoisePowerDb = double.NegativeInfinity;
+            return;
         }
 
         // 读取配置快照（允许良性竞争）
@@ -102,8 +123,8 @@ public sealed class ChannelModel
         int workRate = Math.Max(1, _cfg.SampleRate) * L;
 
         // ---- 1. 上采样（线性插值，保持块间连续） ----
-        int wlen = n * L;
-        double[] w = new double[wlen];
+        int wlen = checked(n * L);
+        double[] w = Reserve(ref _work, wlen);
         if (L == 1)
         {
             for (int i = 0; i < n; i++) w[i] = input[i];
@@ -157,29 +178,28 @@ public sealed class ChannelModel
             int maxDelayW = 0;
             for (int k = 0; k < taps.Length; k++)
             {
-                int d = taps[k].DelaySamples * L;
+                if (taps[k].DelaySamples < 0) throw new ArgumentOutOfRangeException(nameof(taps));
+                int d = checked(taps[k].DelaySamples * L);
                 if (d > maxDelayW) maxDelayW = d;
             }
             // 构造 [上块尾部(maxDelayW) | 本块] 便于跨块卷积
             if (_firTail.Length != maxDelayW)
                 _firTail = new double[maxDelayW];
 
-            double[] buf = new double[maxDelayW + wlen];
+            double[] buf = Reserve(ref _history, checked(maxDelayW + wlen));
             Array.Copy(_firTail, 0, buf, 0, maxDelayW);
             Array.Copy(w, 0, buf, maxDelayW, wlen);
 
-            double[] outp = new double[wlen];
             for (int i = 0; i < wlen; i++)
             {
                 double acc = 0.0;
                 int baseIdx = maxDelayW + i;
                 for (int k = 0; k < taps.Length; k++)
                     acc += taps[k].GainLinear * buf[baseIdx - taps[k].DelaySamples * L];
-                outp[i] = acc;
+                w[i] = acc;
             }
             // 保存尾部供下块使用
             Array.Copy(buf, wlen, _firTail, 0, maxDelayW);
-            w = outp;
         }
 
         // ---- 5. 慢衰落包络（Rayleigh / Rician，乘性） ----
@@ -187,8 +207,8 @@ public sealed class ChannelModel
         {
             if (!_fadeInit)
             {
-                _fadeRe = NextGaussian() * Math.Sqrt(0.5);
-                _fadeIm = NextGaussian() * Math.Sqrt(0.5);
+                _fadeRe = _fade.Next() * Math.Sqrt(0.5);
+                _fadeIm = _fade.Next() * Math.Sqrt(0.5);
                 _fadeInit = true;
             }
             // AR(1) 相关系数：多普勒越高，衰落变化越快
@@ -202,8 +222,8 @@ public sealed class ChannelModel
 
             for (int i = 0; i < wlen; i++)
             {
-                _fadeRe = rho * _fadeRe + innov * NextGaussian() * Math.Sqrt(0.5);
-                _fadeIm = rho * _fadeIm + innov * NextGaussian() * Math.Sqrt(0.5);
+                _fadeRe = rho * _fadeRe + innov * _fade.Next() * Math.Sqrt(0.5);
+                _fadeIm = rho * _fadeIm + innov * _fade.Next() * Math.Sqrt(0.5);
                 double hr = losAmp + difScale * _fadeRe;
                 double hi = difScale * _fadeIm;
                 double env = Math.Sqrt(hr * hr + hi * hi);
@@ -220,41 +240,33 @@ public sealed class ChannelModel
             double phaseStd = _cfg.PhaseNoiseEnabled
                 ? (_cfg.PhaseNoiseStdDeg * Math.PI / 180.0) / (2.0 * Math.PI) : 0.0; // 折算为样本比例
 
-            double[] ext = new double[JitterPad + wlen];
+            double[] ext = Reserve(ref _history, checked(JitterPad + wlen));
             Array.Copy(_jitterTail, 0, ext, 0, JitterPad);
             Array.Copy(w, 0, ext, JitterPad, wlen);
 
-            double[] outp = new double[wlen];
             for (int i = 0; i < wlen; i++)
             {
                 if (jitterStep > 0)
                 {
-                    _jitterFrac += NextGaussian() * jitterStep;
+                    _jitterFrac += _timing.Next() * jitterStep;
                     _jitterFrac = Clamp(_jitterFrac, -2.0, 2.0);
                 }
-                double phaseComp = phaseStd > 0 ? NextGaussian() * phaseStd : 0.0;
-                double pos = JitterPad + i - (_jitterFrac + phaseComp);
+                double phaseComp = phaseStd > 0 ? _timing.Next() * phaseStd : 0.0;
+                // 增加两个工作采样的固定延迟，正负抖动均只引用当前及历史采样。
+                double pos = JitterPad + i - Clamp(2.0 + _jitterFrac + phaseComp, 0, JitterPad);
                 int idx = (int)Math.Floor(pos);
                 double frac = pos - idx;
                 if (idx < 0) { idx = 0; frac = 0; }
                 if (idx > JitterPad + wlen - 2) { idx = JitterPad + wlen - 2; frac = 1.0; }
-                outp[i] = ext[idx] * (1.0 - frac) + ext[idx + 1] * frac;
+                w[i] = ext[idx] * (1.0 - frac) + ext[idx + 1] * frac;
             }
-            // 保存尾部
-            for (int t = 0; t < JitterPad; t++)
-                _jitterTail[t] = w[wlen - JitterPad + t];
-            w = outp;
+            Array.Copy(ext, wlen, _jitterTail, 0, JitterPad);
         }
 
         // ---- 7. 降采样（盒式平均抗混叠） ----
-        double[] outSig;
-        if (L == 1)
+        double[] outSig = w;
+        if (L > 1)
         {
-            outSig = w;
-        }
-        else
-        {
-            outSig = new double[n];
             for (int i = 0; i < n; i++)
             {
                 double s = 0.0;
@@ -264,24 +276,21 @@ public sealed class ChannelModel
         }
 
         // ---- 8. AWGN（原始采样率，按目标 SNR） ----
-        double noiseVar = 0.0;
-        if (_cfg.AwgnEnabled && _cfg.SnrDb < 60.0)
+        double snr = _cfg.SnrDb;
+        if (_cfg.AwgnEnabled && snr < 60.0)
         {
-            // 估计当前块信号功率并更新 EMA
-            double p = 0.0;
-            for (int i = 0; i < n; i++) p += outSig[i] * outSig[i];
-            p /= n;
-            _sigPowerEma = _sigPowerEma <= 0 ? p : 0.2 * p + 0.8 * _sigPowerEma;
-
-            double snrLin = Math.Pow(10.0, _cfg.SnrDb / 10.0);
-            noiseVar = _sigPowerEma / snrLin;
-            double noiseStd = Math.Sqrt(noiseVar);
+            // 逐采样更新功率，时间常数约 50 ms，不随块长改变。
+            double alpha = 1.0 - Math.Exp(-20.0 / Math.Max(1, _cfg.SampleRate));
+            double varianceScale = Math.Pow(10.0, -snr / 10.0);
             for (int i = 0; i < n; i++)
-                outSig[i] += NextGaussian() * noiseStd;
-
+            {
+                double p = outSig[i] * outSig[i];
+                _sigPowerEma = _sigPowerEma <= 0 ? p : _sigPowerEma + alpha * (p - _sigPowerEma);
+                outSig[i] += _noise.Next() * Math.Sqrt(_sigPowerEma * varianceScale);
+            }
             LastSignalPowerDb = 10.0 * Math.Log10(_sigPowerEma + 1e-20);
-            LastNoisePowerDb = 10.0 * Math.Log10(noiseVar + 1e-20);
-            LastAppliedSnrDb = _cfg.SnrDb;
+            LastNoisePowerDb = 10.0 * Math.Log10(_sigPowerEma * varianceScale + 1e-20);
+            LastAppliedSnrDb = snr;
         }
         else
         {
@@ -293,8 +302,7 @@ public sealed class ChannelModel
             LastAppliedSnrDb = double.PositiveInfinity;
         }
 
-        // 输出（带衛生化：避免 NaN/Inf 与极端幅度传入解调器）
-        var result = new float[n];
+        // 限制非有限数及异常幅度。
         for (int i = 0; i < n; i++)
         {
             double v = outSig[i];
@@ -303,6 +311,5 @@ public sealed class ChannelModel
             else if (v < -4.0) v = -4.0;
             result[i] = (float)v;
         }
-        return result;
     }
 }

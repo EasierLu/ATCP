@@ -14,7 +14,7 @@ namespace SimCommon;
 /// <summary>写音频采样到输出设备 (Speaker/DAC)</summary>
 /// <param name="samples">交错格式浮点采样数据指针</param>
 /// <param name="nSamples">每通道采样数</param>
-/// <param name="nChannels">通道数 (下行=2, 上行=1)</param>
+/// <param name="nChannels">tx_channels 指定的交错声道数 (1 或 2)</param>
 /// <param name="userData">用户自定义数据指针</param>
 /// <returns>实际写入的每通道采样数，负值表示错误</returns>
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -28,6 +28,15 @@ public delegate int AudioReadFunc(IntPtr samples, int nSamples, int nChannels, I
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
 public delegate uint GetTimeMsFunc(IntPtr userData);
 
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate IntPtr AtcpAllocateFunc(nuint bytes, IntPtr userData);
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate void AtcpDeallocateFunc(IntPtr memory, IntPtr userData);
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate void AtcpLogFunc(AtcpStatus status, IntPtr message, IntPtr userData);
+
 /* ================================================================
  * 结构体 — 匹配 C 侧的内存布局
  * ================================================================ */
@@ -40,19 +49,15 @@ public struct AtcpPlatform
     public IntPtr audio_read;    // AudioReadFunc 的函数指针
     public IntPtr get_time_ms;   // GetTimeMsFunc 的函数指针
     public IntPtr user_data;     // 用户自定义数据
+    public IntPtr allocate;      // AtcpAllocateFunc，和 deallocate 配对
+    public IntPtr deallocate;
+    public IntPtr log;
 }
 
-/// <summary>
-/// 统计信息 (对应 C 侧 atcp_stats_t，见 types.h)。
-///
-/// 重要：此结构体的字段顺序与数量必须与 C 侧 atcp_stats_t 完全一致。
-/// 旧版本缺少 SnrEma / RttMsAvg 等字段，导致 atcp_get_stats 按值返回时
-/// 字段错位，且 C 侧写入 56 字节而托管仅分配 28 字节造成越界。此处补齐全部字段。
-/// </summary>
+/// <summary>与 atcp_stats_t 按字段顺序、类型及大小对齐。</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct AtcpStats
 {
-    public float Ber;                  // 误码率(库估计值，非逐比特测量)
     public float SnrDb;                // 瞬时信噪比 (dB)
     public float SnrEma;               // SNR 指数移动平均
     public float ThroughputBps;        // 有效吞吐率 (bps)
@@ -61,11 +66,26 @@ public struct AtcpStats
     public uint FramesReceived;
     public uint RetransmitCount;
     public uint AckMissCount;
-    public uint ConsecutiveCrcFail;    // 连续 CRC 失败计数
+    public uint ConsecutiveDataFailures;
     public uint ReconnectCount;        // 重连次数
     public uint LinkUptimeMs;          // 连接持续时间 (ms)
     public int QamOrderCurrent;        // 当前使用的调制阶数
     public int LinkQualityScore;       // 链路质量评分 (0-100)
+}
+
+/// <summary>与 atcp_diagnostics_t 对齐。</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct AtcpDiagnostics
+{
+    public int ProtocolVersion, PeerProtocolVersion;
+    public uint NegotiatedFeatures, SessionId;
+    public int MaxQamOrder, MaxCodewords, TxCredit, LastError;
+    public float ClockOffsetPpm;
+    public uint SyncFailures, DataFailures, ControlFailures, HandshakeFailures, SessionDrops;
+    public uint WindowProbes, DataBursts, ControlBursts, RateChanges, MaxAckWaitMs, MaxTxWaitMs;
+    public ulong DataSamples, ControlSamples, InstanceBytes;
+    public int LastDataOrder;
+    public uint PiggybackAcks;
 }
 
 /// <summary>
@@ -86,8 +106,8 @@ public struct AtcpConfig
     public uint TrainSeed;        // 训练序列 PRNG 种子，默认 42
 
     /* 前导/尾导 */
-    public int LeadIn;            // 前导静音采样数，默认 1024
-    public int LeadOut;           // 尾导静音采样数，默认 1024
+    public int LeadIn;            // 握手前导静音采样数
+    public int LeadOut;           // 握手尾导静音采样数
 
     /* 发射 */
     public float Amplitude;       // 发射幅度，默认 0.85
@@ -107,8 +127,8 @@ public struct AtcpConfig
 
     /* ACK / 重传 */
     public int AckTimeoutMs;      // ACK 超时(ms)，默认 500
-    public int MaxAckMiss;        // 最大连续 ACK 丢失次数，默认 3
-    public int AckRepeat;         // ACK 帧重复发送次数，默认 2
+    public int MaxAckMiss;        // 自适应重传转为 QPSK 的门限
+    public int AckRepeat;         // 重复块和满窗恢复时 ACK 次数上限
 
     /* 心跳 */
     public int HeartbeatIntervalMs;  // 心跳发送间隔(ms)，默认 3000
@@ -122,6 +142,10 @@ public struct AtcpConfig
     public int AdaptiveModulation;   // 是否启用自适应调制，默认 1
     public float SnrMarginDb;        // SNR 余量(dB)，默认 3.0
 
+    public int MaxQamOrder, MaxCodewords, TxChannels;
+    public uint SessionSeed;
+    public ushort SupportedFeatures, RequiredFeatures;
+
     /// <summary>返回与 C 侧 atcp_config_default() 一致的默认配置。</summary>
     public static AtcpConfig Default() => new AtcpConfig
     {
@@ -131,8 +155,8 @@ public struct AtcpConfig
         SubHigh = 200,
         NTrain = 2,
         TrainSeed = 42,
-        LeadIn = 1024,
-        LeadOut = 1024,
+        LeadIn = 0,
+        LeadOut = 0,
         Amplitude = 0.85f,
         RsNsym = 48,
         QamOrder = 16,
@@ -148,6 +172,10 @@ public struct AtcpConfig
         ReconnectBackoffMs = 2000,
         AdaptiveModulation = 1,
         SnrMarginDb = 3.0f,
+        MaxQamOrder = 1024,
+        MaxCodewords = 3,
+        TxChannels = 2,
+        SupportedFeatures = AtcpNative.PiggybackAck,
     };
 }
 
@@ -161,8 +189,8 @@ public enum AtcpState
     Idle = 0,
     Connecting = 1,
     Connected = 2,
-    Disconnecting = 3,
-    Disconnected = 4,
+    Disconnected = 3,
+    Reconnecting = 4,
 }
 
 /// <summary>状态/错误码 (对应 atcp_status_t)</summary>
@@ -182,86 +210,14 @@ public enum AtcpStatus
     ErrBufferEmpty = -11,
     ErrNotConnected = -12,
     ErrQualityLow = -13,
+    ErrIo = -14,
+    ErrProfile = -15,
 }
 
-/* ================================================================
- * P/Invoke 导入 — ATCP 公开 API
- * ================================================================ */
-
+/// <summary>原生布局和线路协议单独编号。函数入口统一由 AtcpLib 加载。</summary>
 public static class AtcpNative
 {
-    /// <summary>
-    /// ATCP 动态库名称。
-    /// 运行时需确保 atcp.dll 在可执行文件旁或系统 PATH 中。
-    /// </summary>
-    private const string DllName = "atcp";
-
-    /* --- 生命周期 --- */
-
-    /// <summary>创建 ATCP 实例</summary>
-    /// <param name="config">配置指针 (IntPtr.Zero = 使用默认配置)</param>
-    /// <param name="platform">平台回调接口</param>
-    /// <returns>实例指针，失败返回 IntPtr.Zero</returns>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr atcp_create(IntPtr config, ref AtcpPlatform platform);
-
-    /// <summary>创建 ATCP 实例（使用自定义配置）。映射到同一个 C 导出 atcp_create。</summary>
-    [DllImport(DllName, EntryPoint = "atcp_create", CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr atcp_create_cfg(ref AtcpConfig config, ref AtcpPlatform platform);
-
-    /// <summary>销毁实例并释放所有资源</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void atcp_destroy(IntPtr inst);
-
-    /* --- 连接管理 --- */
-
-    /// <summary>发起连接 (主动端)</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_connect(IntPtr inst);
-
-    /// <summary>等待连接 (被动端)</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_accept(IntPtr inst);
-
-    /// <summary>断开连接</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_disconnect(IntPtr inst);
-
-    /* --- 数据传输 --- */
-
-    /// <summary>发送数据</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_send(IntPtr inst, byte[] data, nuint len);
-
-    /// <summary>接收数据</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_recv(IntPtr inst, byte[] buf, nuint bufLen, out nuint received);
-
-    /* --- 主循环 --- */
-
-    /// <summary>事件驱动 tick，建议 10-15ms 周期调用</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_tick(IntPtr inst);
-
-    /* --- 状态查询 --- */
-
-    /// <summary>获取当前连接状态</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern AtcpState atcp_get_state(IntPtr inst);
-
-    /// <summary>获取统计信息</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern AtcpStats atcp_get_stats(IntPtr inst);
-
-    /// <summary>获取音频缓冲区大小（float 个数），平台层 audio_read 返回值不应超过此值</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_get_audio_buf_size(IntPtr inst);
-
-    /// <summary>获取链路质量评分 (0-100)</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_get_link_quality(IntPtr inst);
-
-    /// <summary>重置实例到 IDLE 状态（不销毁，可重新连接）</summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int atcp_reset(IntPtr inst);
+    public const uint AbiVersion = 1;
+    public const int ProtocolVersion = 1;
+    public const ushort PiggybackAck = 1;
 }

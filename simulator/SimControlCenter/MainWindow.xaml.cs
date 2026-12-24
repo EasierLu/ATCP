@@ -42,8 +42,8 @@ public partial class MainWindow : Window
         UlWavePlot.Title = "波形"; UlWavePlot.YMin = -1.0; UlWavePlot.YMax = 1.0;
         DlSpectrumPlot.Title = "幅度谱"; DlSpectrumPlot.Unit = "dB";
 
-        UlWaterfall.Title = "上行 L→U (9003)";
-        DlWaterfall.Title = "下行 U→L (9001)";
+        UlWaterfall.Title = "上行 L→U";
+        DlWaterfall.Title = "下行 U→L";
 
         SweepPlot.Title = "Goodput"; SweepPlot.Unit = "k"; SweepPlot.YMin = 0;
     }
@@ -63,15 +63,15 @@ public partial class MainWindow : Window
         var ul = _vm.GetWaveform(false);
         DlWavePlot.SetSeries(new PlotSeries { Data = TakeLast(dl, 1024), Stroke = ClrBlue, Thickness = 1.0 });
         UlWavePlot.SetSeries(new PlotSeries { Data = TakeLast(ul, 1024), Stroke = ClrCyan, Thickness = 1.0 });
-        DlSpectrumPlot.SetSeries(new PlotSeries { Data = Spectrum(dl), Stroke = ClrBlue, Thickness = 1.0 });
+        var spectrum = Spectrum(dl);
+        DlSpectrumPlot.SetSeries(new PlotSeries { Data = spectrum, Stroke = ClrBlue, Thickness = 1.0 });
 
-        // 实时频谱瓀布图（常驻，左上行/右下行）
+        // 实时频谱瀑布图（常驻，左上行/右下行）
         UlWaterfall.PushSpectrum(Spectrum(ul));
-        DlWaterfall.PushSpectrum(Spectrum(dl));
+        DlWaterfall.PushSpectrum(spectrum);
 
         // 扫描曲线
-        if (_vm.SweepResults.Count > 0)
-            SweepPlot.SetSeries(new PlotSeries { Data = _vm.SweepResults.Select(r => r.GoodputKbps).ToArray(), Stroke = ClrGreen, Thickness = 2.0 });
+        SweepPlot.SetSeries(new PlotSeries { Data = _vm.SweepResults.Select(r => r.GoodputKbps).ToArray(), Stroke = ClrGreen, Thickness = 2.0 });
 
         // 日志自动滚动
         if (LogList.Items.Count > 0)

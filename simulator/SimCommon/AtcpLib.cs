@@ -3,11 +3,7 @@
  *
  * 通过 NativeLibrary 动态加载指定的 atcp 动态库，并解析导出函数。
  *
- * 关键用途：ATCP 库为“单实例/单线程”设计（其全局 FFT plan g_fft_plan 等为进程级
- *   可变状态）。若在同一进程内运行两个 ATCP 实例（上位机 + 下位机），会因共享全局
- *   状态而崩溃（0xC0000005）。解决办法：让两个实例加载各自独立的 DLL 副本
- *   （atcp.dll / atcp2.dll）——不同文件路径 => Windows 视为不同模块 => 各自拥有
- *   独立的全局数据段，等效于“进程隔离”，但仍在同一进程内，便于统一编排与遥测。
+ * 每个端点加载独立的原生库副本，隔离 FFT 缓存和工作区。所有调用保持串行。
  */
 
 using System.Runtime.InteropServices;
@@ -18,7 +14,11 @@ namespace SimCommon;
 public sealed class AtcpLib : IDisposable
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr FnCreateDef(IntPtr cfg, ref AtcpPlatform p);
+    private delegate int FnCheckAbi(uint version, nuint config, nuint platform, nuint stats, nuint diagnostics);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate AtcpStatus FnValidate(ref AtcpConfig cfg);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate nuint FnMemoryRequired(ref AtcpConfig cfg);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr FnCreateCfg(ref AtcpConfig cfg, ref AtcpPlatform p);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -34,8 +34,13 @@ public sealed class AtcpLib : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate AtcpStats FnStats(IntPtr i);
 
-    private readonly IntPtr _handle;
-    private readonly FnCreateDef _createDef;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int FnDiagnostics(IntPtr i, out AtcpDiagnostics d);
+
+    private IntPtr _handle;
+    private readonly FnValidate _validate;
+    private readonly FnMemoryRequired _memoryRequired;
+    private readonly FnDiagnostics _diagnostics;
     private readonly FnCreateCfg _createCfg;
     private readonly FnDestroy _destroy;
     private readonly FnInt _connect, _accept, _disconnect, _tick, _audioBufSize, _linkQuality, _reset;
@@ -55,23 +60,38 @@ public sealed class AtcpLib : IDisposable
         T Get<T>(string name) where T : Delegate =>
             Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(_handle, name));
 
-        _createDef = Get<FnCreateDef>("atcp_create");
-        _createCfg = Get<FnCreateCfg>("atcp_create");
-        _destroy = Get<FnDestroy>("atcp_destroy");
-        _connect = Get<FnInt>("atcp_connect");
-        _accept = Get<FnInt>("atcp_accept");
-        _disconnect = Get<FnInt>("atcp_disconnect");
-        _tick = Get<FnInt>("atcp_tick");
-        _audioBufSize = Get<FnInt>("atcp_get_audio_buf_size");
-        _linkQuality = Get<FnInt>("atcp_get_link_quality");
-        _reset = Get<FnInt>("atcp_reset");
-        _send = Get<FnSend>("atcp_send");
-        _recv = Get<FnRecv>("atcp_recv");
-        _getState = Get<FnState>("atcp_get_state");
-        _getStats = Get<FnStats>("atcp_get_stats");
+        try
+        {
+            var check = Get<FnCheckAbi>("atcp_check_abi");
+            if (check(AtcpNative.AbiVersion, (nuint)Marshal.SizeOf<AtcpConfig>(), (nuint)Marshal.SizeOf<AtcpPlatform>(),
+                      (nuint)Marshal.SizeOf<AtcpStats>(), (nuint)Marshal.SizeOf<AtcpDiagnostics>()) != 0)
+                throw new BadImageFormatException("ATCP 原生布局与仿真器不一致，请同时重建 DLL 和仿真器。");
+            _validate = Get<FnValidate>("atcp_config_validate");
+            _memoryRequired = Get<FnMemoryRequired>("atcp_memory_required");
+            _createCfg = Get<FnCreateCfg>("atcp_create");
+            _destroy = Get<FnDestroy>("atcp_destroy");
+            _connect = Get<FnInt>("atcp_connect");
+            _accept = Get<FnInt>("atcp_accept");
+            _disconnect = Get<FnInt>("atcp_disconnect");
+            _tick = Get<FnInt>("atcp_tick");
+            _audioBufSize = Get<FnInt>("atcp_get_audio_buf_size");
+            _linkQuality = Get<FnInt>("atcp_get_link_quality");
+            _reset = Get<FnInt>("atcp_reset");
+            _send = Get<FnSend>("atcp_send");
+            _recv = Get<FnRecv>("atcp_recv");
+            _getState = Get<FnState>("atcp_get_state");
+            _getStats = Get<FnStats>("atcp_get_stats");
+            _diagnostics = Get<FnDiagnostics>("atcp_get_diagnostics");
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
-    public IntPtr CreateDefault(ref AtcpPlatform p) => _createDef(IntPtr.Zero, ref p);
+    public AtcpStatus Validate(ref AtcpConfig cfg) => _validate(ref cfg);
+    public nuint MemoryRequired(ref AtcpConfig cfg) => _memoryRequired(ref cfg);
     public IntPtr CreateWithConfig(ref AtcpConfig cfg, ref AtcpPlatform p) => _createCfg(ref cfg, ref p);
     public void Destroy(IntPtr i) => _destroy(i);
     public int Connect(IntPtr i) => _connect(i);
@@ -81,14 +101,29 @@ public sealed class AtcpLib : IDisposable
     public int GetAudioBufSize(IntPtr i) => _audioBufSize(i);
     public int GetLinkQuality(IntPtr i) => _linkQuality(i);
     public int Reset(IntPtr i) => _reset(i);
-    public int Send(IntPtr i, byte[] d, nuint len) => _send(i, d, len);
-    public int Recv(IntPtr i, byte[] b, nuint len, out nuint received) => _recv(i, b, len, out received);
+    public int Send(IntPtr i, byte[] d, nuint len)
+    {
+        ArgumentNullException.ThrowIfNull(d);
+        if (len > (nuint)d.Length) throw new ArgumentOutOfRangeException(nameof(len));
+        return _send(i, d, len);
+    }
+    public int Recv(IntPtr i, byte[] b, nuint len, out nuint received)
+    {
+        ArgumentNullException.ThrowIfNull(b);
+        if (len > (nuint)b.Length) throw new ArgumentOutOfRangeException(nameof(len));
+        return _recv(i, b, len, out received);
+    }
     public AtcpState GetState(IntPtr i) => _getState(i);
     public AtcpStats GetStats(IntPtr i) => _getStats(i);
 
+    public AtcpDiagnostics GetDiagnostics(IntPtr i)
+        => _diagnostics(i, out var result) == 0 ? result :
+           throw new InvalidOperationException("读取 ATCP 诊断失败。");
+
     public void Dispose()
     {
-        if (_handle != IntPtr.Zero) NativeLibrary.Free(_handle);
+        IntPtr handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) NativeLibrary.Free(handle);
     }
 
     /// <summary>
@@ -100,12 +135,12 @@ public sealed class AtcpLib : IDisposable
         string baseDir = AppContext.BaseDirectory;
         string src = Path.Combine(baseDir, sourceDllName);
         string dst = Path.Combine(baseDir, copyName);
-        if (File.Exists(src))
-        {
-            // 若目标不存在或较旧则复制
-            if (!File.Exists(dst) || File.GetLastWriteTimeUtc(dst) < File.GetLastWriteTimeUtc(src))
-                File.Copy(src, dst, overwrite: true);
-        }
+        if (!File.Exists(src)) throw new FileNotFoundException("找不到原生库", src);
+        if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(dst), StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("隔离副本必须使用独立路径", nameof(copyName));
+        // 回切 Debug 或较早构建时不能依赖时间戳。
+        if (!File.Exists(dst) || !File.ReadAllBytes(src).AsSpan().SequenceEqual(File.ReadAllBytes(dst)))
+            File.Copy(src, dst, overwrite: true);
         return dst;
     }
 }

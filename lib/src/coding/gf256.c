@@ -80,6 +80,21 @@ uint8_t gf256_poly_eval(const uint8_t *poly, int poly_len, uint8_t x)
     return result;
 }
 
+void gf256_rs_syndromes(const uint8_t *codeword, int nsym, uint8_t *synd)
+{
+    /* 按非零项累加，缩短码字的已知零填充无需参与。第 j 项对 S_i 的贡献为
+     * α^(log(c[j]) + (254-j)*i)。指数小于 65536，因 256 ≡ 1 (mod 255)，
+     * 可把高低字节之和直接作为双周期 exp 表下标，最大为 510。 */
+    memset(synd, 0, (size_t)nsym);
+    for (int j = 0; j < 255; j++) {
+        if (!codeword[j]) continue;
+        unsigned exponent = gf256_log[codeword[j]];
+        unsigned degree = (unsigned)(254 - j);
+        for (int i = 0; i < nsym; i++, exponent += degree)
+            synd[i] ^= gf256_exp[(exponent & 255u) + (exponent >> 8)];
+    }
+}
+
 void gf256_poly_divmod(const uint8_t *dividend, int div_len,
                        const uint8_t *divisor, int dvs_len,
                        uint8_t *remainder, int *rem_len)
@@ -91,9 +106,11 @@ void gf256_poly_divmod(const uint8_t *dividend, int div_len,
     uint8_t lead = divisor[0];
     for (int i = 0; i <= div_len - dvs_len; i++) {
         if (buf[i] == 0) continue;
-        uint8_t coeff = gf256_div(buf[i], lead);
-        for (int j = 0; j < dvs_len; j++) {
-            buf[i + j] ^= gf256_mul(divisor[j], coeff);
+        /* 首项已被消去，余数只依赖后续部分。 */
+        uint8_t coeff = lead == 1 ? buf[i] : gf256_div(buf[i], lead);
+        const uint8_t *products = gf256_exp + gf256_log[coeff];
+        for (int j = 1; j < dvs_len; j++) {
+            if (divisor[j]) buf[i + j] ^= products[gf256_log[divisor[j]]];
         }
     }
 

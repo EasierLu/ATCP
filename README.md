@@ -6,232 +6,110 @@
 
 [中文](README_CN.md) | **English**
 
-ATCP is a **pure C99, zero-dependency** audio-channel data communication protocol stack library. It establishes a bidirectional data link between a PC and an MCU over a standard 3.5 mm audio interface (Speaker Out / Mic In), enabling covert communication that bypasses the network layer.
+ATCP is a dependency-free C99 library for sending ordered bytes in both directions over an audio connection between a PC and an MCU. The host supplies playback, capture and a monotonic millisecond clock. There is also a Windows simulator for testing the complete link without hardware.
 
-```
-┌─────────────────┐      3.5mm Audio Cable      ┌─────────────────┐
-│    Host (PC)    │ ◄─────────────────────────► │   Device (MCU)  │
-│                 │   Speaker Out ──► ADC In    │                 │
-│                 │   Mic In     ◄── DAC Out    │                 │
-└─────────────────┘                             └─────────────────┘
+```text
+PC playback  ──►  MCU ADC       PC initiates with atcp_connect()
+PC capture   ◄──  MCU DAC       MCU listens with atcp_accept()
 ```
 
-## Features
+[Using the library](lib/USER_GUIDE.md) · [Architecture](lib/DEVELOPER_GUIDE.md) · [Protocol and measurements](docs/PROTOCOL.md)
 
-- **Zero Dependencies** — Pure C99; embeddable on any platform (bare-metal / RTOS / desktop)
-- **Bidirectional** — Downlink: differential stereo OFDM + adaptive QAM (QPSK–256-QAM); Uplink: mono fixed QPSK
-- **Dual Reliability** — Reed-Solomon FEC + sliding-window ARQ with selective retransmission, AIMD congestion window, and RTT-based adaptive timeout
-- **Adaptive Rate** — Real-time SNR-driven QAM order switching (automatic up/down-grade) with peer notification via rate-change frames
-- **Auto Reconnect & Self-Healing** — Heartbeat-based disconnection detection, exponential-backoff reconnection, and runtime modulation fallback on link degradation
-- **High Throughput** — ~90% effective data ratio in streaming mode; up to ~95 kbps downlink
-- **Optimized Hot Path** — Precomputed FFT twiddle tables and QAM constellation lookup tables; cached training waveforms
-- **Adaptive Handshake** — 4-phase negotiation of sample rate, QAM order, etc., with real link-quality (SNR) assessment and automatic fallback
-- **Non-blocking API** — Event-driven design; all operations are asynchronous
-- **Cross-platform** — Windows / Linux / STM32 / ESP32 and more
+## What changed
 
-## Protocol Architecture
+- OFDM supports QPSK and 16, 64, 256, 512, 1024, 2048 and 4096-QAM. Data frames describe their own modulation. Handshakes and standalone acknowledgements use QPSK.
+- Each frame groups up to three independent Reed–Solomon codewords per burst. A damaged word can be retransmitted by itself. Short control messages and small data packets omit known padding.
+- The eight-slot receive window provides backpressure. Acknowledgements can travel with reverse data, and probes recover lost window updates.
+- The receiver checks the training sequence, estimates noise from two separate observations and tracks sampling clock drift. Rate selection accounts for whole OFDM symbols. A higher order with the same airtime gets skipped.
+- Protocol version `1` uses a four-message handshake. It carries the version, physical profile, supported and required feature masks, rate limits and session identifiers. Unknown versions and missing required features are rejected. Applications must start a fresh stream when `session_id` changes.
 
-```
-┌───────────────────────────────┐
-│     Application Layer         │  User code (file transfer, command control, encryption, etc.)
-├───────────────────────────────┤
-│     Link Layer                │  Handshake, heartbeat/auto-reconnect, framing, ARQ (AIMD + adaptive timeout)
-├───────────────────────────────┤
-│     Coding Layer              │  RS FEC encoding/decoding, CRC32 checksum
-├───────────────────────────────┤
-│     Modulation Layer          │  OFDM + M-QAM, frame sync, channel estimation
-├───────────────────────────────┤
-│     Physical Layer            │  Differential signaling, AGC, CFO/SFO compensation
-└───────────────────────────────┘
-```
+## Build and test
 
-## Building
+Run these commands at the repository root with a C99 compiler and CMake. The project declares CMake 3.10 as its minimum. The command examples use a recent CMake with `-S`, `--test-dir` and `--install`.
 
-### Prerequisites
-
-- CMake >= 3.10
-- C99-compatible compiler (MSVC / GCC / Clang)
-
-### Compilation
-
-```bash
-# Shared library (default)
-cmake -B build
+```sh
+cmake -S . -B build -DBUILD_SHARED_LIBS=ON -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
-
-# Static library (recommended for embedded)
-cmake -B build -DBUILD_SHARED_LIBS=OFF
-cmake --build build --config Release
+ctest --test-dir build -C Release --no-tests=error --output-on-failure
+cmake --install build --config Release --prefix out/package
 ```
 
-| CMake Option | Default | Description |
-|---|---|---|
-| `BUILD_SHARED_LIBS` | `ON` | `ON` = shared library, `OFF` = static library |
-| `BUILD_TESTS` | `ON` | Whether to build unit tests |
+For an embedded or static build, use a separate build tree.
 
-> Static library users should define `ATCP_STATIC` in their compile options to suppress DLL export decorations.
+```sh
+cmake -S . -B out/static -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build out/static --config Release
+ctest --test-dir out/static -C Release --no-tests=error --output-on-failure
+```
 
-## Quick Start
+A consuming CMake project can call `add_subdirectory` on this checkout, or set `CMAKE_PREFIX_PATH` to the installation prefix and use the installed target.
+
+```cmake
+find_package(ATCP CONFIG REQUIRED)
+target_link_libraries(my_device PRIVATE ATCP::atcp)
+```
+
+The target propagates `ATCP_STATIC` for static consumers. Define it manually if linking a static archive outside CMake. The installable API consists of `atcp.h`, `types.h`, `config.h` and `platform.h` in `include/atcp`. The other headers under `lib/include/atcp` are for source-tree tests and require internal symbols.
+
+## Integrate
+
+Zero-initialize `atcp_platform_t` and set the audio callbacks, clock and `user_data`. Use `atcp_config_validate` before creating a link and `atcp_memory_required` to size its single allocation. ATCP processes one symbol at a time. The default mono instance uses 32,504 bytes on Windows x64, plus shared tables, scratch space and stack. For a platform memory pool, set `-DATCP_NO_HEAP=ON` and provide both allocation callbacks. See the [platform guide](lib/USER_GUIDE.md).
 
 ```c
 #include <atcp/atcp.h>
 
-/* 1. Implement platform callbacks */
-int my_audio_write(const float *samples, int n, int ch, void *ud) { /* write to speaker */ return n; }
-int my_audio_read(float *samples, int n, int ch, void *ud)        { /* read from mic */   return n; }
-uint32_t my_get_time_ms(void *ud)                                  { return get_system_time_ms(); }
-
-int main(void) {
-    /* 2. Configure platform callbacks */
-    atcp_platform_t platform = {0};
-    platform.audio_write = my_audio_write;
-    platform.audio_read  = my_audio_read;
-    platform.get_time_ms = my_get_time_ms;
-
-    /* 3. Create instance (NULL = use default config) */
-    atcp_instance_t *inst = atcp_create(NULL, &platform);
-
-    /* 4. Initiate connection */
-    atcp_connect(inst);
-
-    /* 5. Main loop (recommended 10-15 ms interval) */
-    while (1) {
-        atcp_tick(inst);
-
-        if (atcp_get_state(inst) == ATCP_STATE_CONNECTED) {
-            const uint8_t msg[] = "Hello MCU!";
-            atcp_send(inst, msg, sizeof(msg));
-
-            uint8_t buf[256];
-            size_t received = 0;
-            if (atcp_recv(inst, buf, sizeof(buf), &received) == ATCP_OK) {
-                /* process received data */
-            }
-        }
+atcp_instance_t *open_link(const atcp_platform_t *io, int is_host)
+{
+    atcp_config_t cfg = atcp_config_default();
+    cfg.tx_channels = is_host ? 2 : 1;
+    atcp_instance_t *link = atcp_create(&cfg, io);
+    if (!link) return NULL;
+    atcp_status_t rc = is_host ? atcp_connect(link) : atcp_accept(link);
+    if (rc != ATCP_OK) {
+        atcp_destroy(link);
+        return NULL;
     }
-
-    atcp_destroy(inst);
-    return 0;
+    return link;
 }
 ```
 
-## API Overview
+1. Drive `atcp_tick` from one owner thread, including during idle periods and reconnects. Start with a 10 ms cadence for the default 44.1 kHz profile. Keep the callbacks nonblocking and avoid re-entry.
+2. Audio counts are samples **per channel**. Output is interleaved `[x, -x]` or mono `[x]`. Input is mono baseband. Callbacks may accept a prefix or return zero. Negative or oversized counts are I/O errors.
+3. Once connected, submit 1 to `ATCP_MAX_SEND_BYTES` (8192) bytes. On `ATCP_ERR_BUSY`, retain the bytes and retry after more ticks. Success confirms a local copy. Read the ordered stream with `atcp_recv` until `ATCP_ERR_BUFFER_EMPTY`. One send may require multiple reads.
+4. Inspect `atcp_get_stats` and `atcp_get_diagnostics` on the owner thread. Call `atcp_destroy` when finished. See [the standalone public API test](lib/tests/test_public_api.c) for runnable callbacks and error handling.
 
-| Function | Description |
-|---|---|
-| `atcp_create(config, platform)` | Create an instance; pass `NULL` for `config` to use defaults |
-| `atcp_destroy(inst)` | Destroy instance and release all resources |
-| `atcp_connect(inst)` | Initiate connection (active side), non-blocking |
-| `atcp_accept(inst)` | Wait for connection (passive side), non-blocking |
-| `atcp_disconnect(inst)` | Disconnect |
-| `atcp_send(inst, data, len)` | Send data, non-blocking |
-| `atcp_recv(inst, buf, len, &received)` | Receive data |
-| `atcp_tick(inst)` | Drive the protocol stack (audio I/O, frame sync, demodulation, ARQ, heartbeat) |
-| `atcp_get_state(inst)` | Get current connection state (incl. `ATCP_STATE_RECONNECTING`) |
-| `atcp_get_stats(inst)` | Get statistics (BER, SNR, throughput, RTT, reconnect count, link quality, etc.) |
-| `atcp_get_link_quality(inst)` | Get composite link-quality score (0–100) |
-| `atcp_reset(inst)` | Reset instance back to IDLE (reconnectable without destroy/recreate) |
-| `atcp_get_audio_buf_size(inst)` | Get required audio buffer size (number of floats) |
+ATCP uses a shared FFT table and scratch space. Use one active endpoint per loaded library and serialize calls. CRC and session identifiers support accidental error detection and stale-frame rejection. Applications requiring authentication or confidentiality must provide them separately.
 
-## Project Structure
+## Choosing a profile
 
-```
-ATCP/
-├── CMakeLists.txt                 # Top-level build config
-├── lib/                           # Core C protocol stack library
-│   ├── CMakeLists.txt             # Library build config
-│   ├── USER_GUIDE.md              # User guide
-│   ├── DEVELOPER_GUIDE.md         # Developer guide
-│   ├── include/atcp/              # Public headers
-│   │   ├── atcp.h                 #   Unified API entry point
-│   │   ├── types.h                #   Type definitions, status codes
-│   │   ├── config.h               #   Configuration struct & defaults
-│   │   └── platform.h             #   Platform abstraction callbacks
-│   ├── src/
-│   │   ├── atcp.c                 # API implementation (integration layer)
-│   │   ├── common/                # FFT, complex math, ring buffer, PRNG
-│   │   ├── physical/              # Differential coding, AGC, CFO/SFO compensation
-│   │   ├── modulation/            # OFDM, QAM, training sequences, frame sync, channel estimation
-│   │   ├── coding/                # RS FEC, CRC32, GF(256)
-│   │   └── link/                  # Framing, handshake, ARQ, ACK, heartbeat
-│   └── tests/                     # Unit tests & integration tests
-└── simulator/                     # C# simulator + WPF control center
-    ├── ATCP.Simulator.sln         # Visual Studio solution
-    ├── SimCommon/                 # Shared lib: P/Invoke, TCP audio transport, channel model,
-    │                             #   reusable engines, PRBS/FFT, cross-process telemetry
-    ├── SimControlCenter/          # WPF unified control center (GUI)
-    ├── SimUpper/                  # Host simulator (console, reuses engine)
-    ├── SimMiddleware/             # Relay + channel-impairment injection
-    └── SimLower/                  # Device simulator (console, reuses engine)
-```
+The default uses 512 FFT points, 32 cyclic-prefix samples, bins 2–200, two training symbols, 48 parity bytes and adaptive modulation starting at 16-QAM. The default ceiling is 1024. For experimental 2048 or 4096-QAM, raise `max_qam_order` on both endpoints. To force that order, set `qam_order` to match and `adaptive_modulation` to zero.
 
-## Platform Porting
-
-Using ATCP requires implementing three callbacks in `atcp_platform_t`:
-
-| Callback | Description |
-|---|---|
-| `audio_write` | Write audio samples to the output device (Speaker / DAC) |
-| `audio_read` | Read audio samples from the input device (Mic / ADC) |
-| `get_time_ms` | Return current system time in milliseconds |
-
-| Platform | audio_write / audio_read | get_time_ms |
-|---|---|---|
-| Windows | WASAPI / PortAudio | `GetTickCount()` |
-| Linux | ALSA / PulseAudio | `clock_gettime()` |
-| STM32 | DMA + DAC/ADC | `HAL_GetTick()` |
-| ESP32 | I2S Driver | `esp_timer_get_time() / 1000` |
+A clean, paced native loopback with 32 KiB in 2048-byte submissions measured **39.0 kbps at 64-QAM**, **49.2 kbps at 256, 512 or 1024-QAM** with 199 carriers, and **55.4 kbps at 1024-QAM** with 204 carriers. At 227 carriers, 512-QAM can also fit three words in three payload symbols. Wider profiles require additional analog bandwidth. These are simulation results. PC audio hardware and MCU performance remain unverified. See [method and limitations](docs/PROTOCOL.md).
 
 ## Simulator
 
-ATCP includes a C# simulation suite that emulates the audio channel over TCP, enabling protocol-stack validation and **channel-impairment experiments without real hardware**. It ships with a **WPF unified control center (GUI)** alongside the standalone console tools.
+The .NET 9 WPF application uses a single simulation thread, two isolated native modules and in-memory sample FIFOs. Build the shared library first. On Windows, either build the solution directly or run the shortcut.
 
-| Component | Description |
-|---|---|
-| **SimControlCenter** | WPF unified control center. Three tabs: **Link Monitor** (state / signal strength / RTT / throughput / BER / link quality with live charts), **Channel Simulation** (live impairment sliders + waveform & spectrum), **Performance Test** (PRBS + SNR sweep, CSV export). Hosts the middleware in-process and launches host/device as isolated child processes. |
-| **SimUpper** | Host simulator — initiates connection, sends/receives data (text-echo or PRBS mode) |
-| **SimMiddleware** | Relay + **channel-impairment injection** between host and device |
-| **SimLower** | Device simulator — accepts connection, echo / PRBS verification |
-| **SimCommon** | Shared library — P/Invoke wrappers, TCP audio transport, reusable engines, channel model, PRBS/FFT, cross-process telemetry |
-
-### Channel-impairment model (SimMiddleware, live-tunable)
-
-The middleware interprets the byte stream as float32 audio waveforms and applies a configurable physical-layer channel:
-
-- **AWGN** — target-SNR-driven Gaussian noise
-- **Multipath / frequency-selective fading** — configurable tapped-delay-line FIR
-- **Slow fading** — Rayleigh / Rician envelope (Doppler / K-factor)
-- **Phase noise & clock jitter** — fractional-delay resampling (ppm / σ°)
-- **Amplitude distortion** — tanh soft-clip + gain + DC offset
-- **AGC** — ported from `agc.c` (attack/release peak tracking)
-- **High-precision oversampling** — 1/2/4× internal processing
-- Presets: Clean / MildIndoor / UrbanMultipath / Harsh
-
-### Running
-
-```bash
-# 1. Build the core library first (produces atcp.dll)
-cmake -B build && cmake --build build --config Release
-
-# 2. Build the simulator suite
+```powershell
 dotnet build simulator/ATCP.Simulator.sln -c Release
 
-# 3a. GUI: run SimControlCenter and click Start
-#     (hosts the middleware in-process, launches SimUpper/SimLower as child processes)
+simulator\build.bat            # Release (default)
+simulator\build.bat Debug      # Debug config
+simulator\build.bat lib        # Include all enabled native targets
+simulator\build.bat --pause    # Always pause after build (for double-click use)
+# build.bat auto-skips pause in CI or non-interactive shells.
 
-# 3b. Or run the three consoles separately (start middleware first):
-#     SimMiddleware [--preset=Clean|MildIndoor|UrbanMultipath|Harsh] [--snr=<dB>]
-#     SimUpper [host] [--prbs]
-#     SimLower [host] [--prbs]
+$app = "simulator/SimControlCenter/bin/Release/net9.0-windows/SimControlCenter.dll"
+dotnet $app                    # GUI
+dotnet $app --channeltest      # Model, drift, PRBS and parser checks
+dotnet $app --filetest         # Queueing, integrity and interrupted transfers
+dotnet $app --uitest           # Headless WPF layout and commands
 ```
 
-> **Note:** The ATCP core is single-instance / single-process by design (e.g. a global FFT plan), so the GUI runs the host and device as separate processes and hosts the impairment-free middleware in-process for visualization. The simulator depends on `atcp.dll`; build the core library first.
+The batch script incrementally builds the selected DLL when CMake is available. To use a different native build, pass `-p:AtcpNativePath=C:\absolute\path\atcp.dll` to `dotnet build`. The simulator checks the selected path during the build.
 
-## Documentation
-
-- [User Guide](lib/USER_GUIDE.md) — Build steps, full API reference, configuration parameters
-- [Developer Guide](lib/DEVELOPER_GUIDE.md) — Architecture design, module details, coding standards, extension guide
+Use continuous sampling for rate comparisons. Fast loopback uses elapsed computer time. For 2048-byte submissions choose 2040 PRBS payload bytes plus the eight-byte header. File mode queues up to eight waiting files per direction. It verifies SHA-256 before publishing files to `received/` beside the application. An interrupted file must be submitted again.
 
 ## License
 
-See the [LICENSE](LICENSE) file.
+[MIT](LICENSE)

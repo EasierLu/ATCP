@@ -22,4 +22,7 @@ float atcp_agc_get_gain(const atcp_agc_t *agc);
 /* 重置AGC状态 */
 void atcp_agc_reset(atcp_agc_t *agc);
 
+/* 仅跟踪输入电平，不修改用于后续 FFT 的原始样本。 */
+void atcp_agc_track(atcp_agc_t *agc, const float *samples, int n);
+
 #endif

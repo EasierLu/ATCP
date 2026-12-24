@@ -47,6 +47,17 @@ static void test_fft_ifft_roundtrip(int N, int *passes, int *failures)
     atcp_status_t s1 = atcp_fft(buf, N);
     TEST_ASSERT(s1 == ATCP_OK, "FFT should succeed");
 
+    /* Compare the forward transform against an independent double-precision DFT. */
+    for (int k = 0; k < N; k += N > 64 ? 13 : 1) {
+        double re = 0, im = 0;
+        for (int j = 0; j < N; j++) {
+            double phase = -6.283185307179586 * j * k / N;
+            re += orig[j].re * cos(phase) - orig[j].im * sin(phase);
+            im += orig[j].re * sin(phase) + orig[j].im * cos(phase);
+        }
+        TEST_ASSERT(fabs(re - buf[k].re) < 1e-4 && fabs(im - buf[k].im) < 1e-4, "FFT matches DFT");
+    }
+
     atcp_status_t s2 = atcp_ifft(buf, N);
     TEST_ASSERT(s2 == ATCP_OK, "IFFT should succeed");
 
@@ -107,9 +118,9 @@ int main(void)
     /* Test 3: Different N values */
     printf("--- Test 3: Different N values ---\n");
     {
-        int sizes[] = {128, 256, 512, 1024};
+        int sizes[] = {2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
         int s;
-        for (s = 0; s < 4; s++) {
+        for (s = 0; s < (int)(sizeof(sizes) / sizeof(sizes[0])); s++) {
             printf("  N=%d\n", sizes[s]);
             test_fft_ifft_roundtrip(sizes[s], &passes, &failures);
         }
@@ -124,9 +135,13 @@ int main(void)
         atcp_status_t s1 = atcp_fft(dummy, 100); /* non-power-of-2 */
         TEST_ASSERT(s1 == ATCP_ERR_INVALID_PARAM, "N=100 should return INVALID_PARAM");
 
+        TEST_ASSERT(atcp_fft(dummy, ATCP_FFT_MAX * 2) == ATCP_ERR_INVALID_PARAM, "oversized FFT");
+        TEST_ASSERT(atcp_ifft(dummy, ATCP_FFT_MAX * 2) == ATCP_ERR_INVALID_PARAM, "oversized IFFT");
+
         atcp_status_t s2 = atcp_fft(dummy, 0);
         TEST_ASSERT(s2 == ATCP_ERR_INVALID_PARAM, "N=0 should return INVALID_PARAM");
     }
 
+    test_fft_ifft_roundtrip(512, &passes, &failures);
     TEST_SUMMARY();
 }

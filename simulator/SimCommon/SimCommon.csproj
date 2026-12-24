@@ -6,18 +6,16 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
-  <!-- 将 ATCP 原生 DLL 复制到输出目录 -->
+  <!-- 多配置生成器按 Configuration 选库，单配置生成器可指定 -p:AtcpNativePath=...。 -->
+  <PropertyGroup>
+    <AtcpNativeRoot>$(MSBuildThisFileDirectory)..\..\build\lib</AtcpNativeRoot>
+    <AtcpNativePath Condition="'$(AtcpNativePath)' == '' And Exists('$(AtcpNativeRoot)\$(Configuration)\atcp.dll')">$(AtcpNativeRoot)\$(Configuration)\atcp.dll</AtcpNativePath>
+    <AtcpNativePath Condition="'$(AtcpNativePath)' == ''">$(AtcpNativeRoot)\atcp.dll</AtcpNativePath>
+  </PropertyGroup>
+  <Target Name="CheckAtcpLibrary" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="!Exists('$(AtcpNativePath)')" Text="未找到 $(Configuration) 版 atcp.dll。请先生成共享库，或指定 AtcpNativePath 的绝对路径。"/>
+  </Target>
   <ItemGroup>
-    <None Include="$(MSBuildThisFileDirectory)..\..\build\lib\Release\atcp.dll"
-          Condition="Exists('$(MSBuildThisFileDirectory)..\..\build\lib\Release\atcp.dll')">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Link>atcp.dll</Link>
-    </None>
-    <None Include="$(MSBuildThisFileDirectory)..\..\build\lib\Debug\atcp.dll"
-          Condition="!Exists('$(MSBuildThisFileDirectory)..\..\build\lib\Release\atcp.dll') And Exists('$(MSBuildThisFileDirectory)..\..\build\lib\Debug\atcp.dll')">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Link>atcp.dll</Link>
-    </None>
+    <None Include="$(AtcpNativePath)" Link="atcp.dll" CopyToOutputDirectory="Always" CopyToPublishDirectory="Always"/>
   </ItemGroup>
-
 </Project>

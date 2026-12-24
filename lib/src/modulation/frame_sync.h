@@ -17,9 +17,11 @@ typedef struct {
     float *delay_buf;       /* 延迟缓冲区，大小 n_fft + cp_len */
     int delay_buf_size;
     int delay_buf_pos;
-    float p_re, p_im;       /* P(d) 的实部虚部（增量更新） */
-    float r_val;             /* R(d)（增量更新） */
-    float coarse_threshold;  /* 粗同步门限，典型0.8 */
+    double correlation;      /* CP 与符号尾的滑动内积 */
+    double early_energy;
+    double late_energy;
+    double train_energy;
+    float coarse_threshold;  /* 双窗归一化相关系数的平方 */
 
     /* 细同步状态 */
     float *train_time;       /* 预生成的训练符号时域波形 */
@@ -32,11 +34,9 @@ typedef struct {
     int sample_count;        /* 已输入的总采样数 */
 } atcp_frame_sync_t;
 
-/* 初始化（需要外部提供缓冲区内存或内部malloc） */
-atcp_status_t atcp_frame_sync_init(atcp_frame_sync_t *sync, const atcp_config_t *cfg);
-
-/* 释放内部资源 */
-void atcp_frame_sync_free(atcp_frame_sync_t *sync);
+/* storage 由调用方持有，至少需要两个含 CP 符号的 float 空间。 */
+atcp_status_t atcp_frame_sync_init(atcp_frame_sync_t *sync, const atcp_config_t *cfg,
+                                    float *storage, size_t count);
 
 /* 重置状态（保留配置） */
 void atcp_frame_sync_reset(atcp_frame_sync_t *sync);
@@ -46,6 +46,9 @@ atcp_status_t atcp_frame_sync_feed(atcp_frame_sync_t *sync, float sample);
 
 /* 批量输入 */
 atcp_status_t atcp_frame_sync_feed_batch(atcp_frame_sync_t *sync, const float *samples, int n);
+
+/* 搜索时丢弃已经排除的前缀。返回可从输入队列移除的采样数，保留相关器状态。 */
+int atcp_frame_sync_trim(atcp_frame_sync_t *sync);
 
 /* 查询是否检测到帧 */
 atcp_bool_t atcp_frame_sync_detected(const atcp_frame_sync_t *sync);

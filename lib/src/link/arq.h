@@ -2,10 +2,11 @@
 #define ATCP_ARQ_H
 #include "../../include/atcp/types.h"
 
-#define ATCP_ARQ_MAX_WINDOW 16
+#define ATCP_ARQ_MAX_WINDOW 8
+#define ATCP_ARQ_RX_WINDOW 8      /* 接收端窗口(受 8 位 rx_bitmap 限制)；发送窗口不得超过它，否则超窗块会被接收端持续拒收→重传耗尽被丢弃→接收序列永久空洞→交付停滞 */
 #define ATCP_ARQ_MAX_BLOCK_SIZE 256
 #define ATCP_ARQ_MIN_WINDOW 2
-#define ATCP_ARQ_MAX_RETX_PER_BLOCK 5
+#define ATCP_ARQ_MAX_RETX_PER_BLOCK 32   /* 持久重传：避免短暂窗口塌缩期间过早丢块造成有序交付断流与双方失步；真死链由心跳超时->重连兜底 */
 
 /* 数据块 */
 typedef struct {
@@ -15,6 +16,7 @@ typedef struct {
     uint8_t flags;       /* 帧标志位（含 ATCP_FLAG_LAST_BLOCK 等） */
     atcp_bool_t valid;
     uint8_t retx_count;  /* 该块的重传次数 */
+    uint8_t sent;        /* 时间戳的全部 32 位均可用，包括 UINT32_MAX */
 } atcp_arq_block_t;
 
 /* 发送端ARQ（AIMD窗口 + 自适应超时） */
@@ -26,6 +28,7 @@ typedef struct {
     int ssthresh;              /* 慢启动阈值 */
     uint16_t base_seq;         /* 窗口起始序号 */
     uint16_t next_seq;         /* 下一个要发送的序号 */
+    uint16_t peer_base;        /* 已通告的接收窗口左边界，独立于选择确认 */
     uint32_t send_time[ATCP_ARQ_MAX_WINDOW];  /* 各块的发送时间 */
     int ack_miss_count;        /* 连续ACK超时计数 */
     uint32_t ack_timeout_ms;   /* 当前ACK超时（自适应） */
@@ -36,6 +39,9 @@ typedef struct {
     float rtt_ema;             /* RTT指数移动平均 */
     float rtt_dev;             /* RTT偏差 */
     int rtt_initialized;       /* RTT是否已初始化 */
+    uint32_t last_shrink_ms;   /* 上次AIMD减窗时刻: 每丢包事件(约1 RTT)仅减半一次 */
+    atcp_bool_t has_shrunk;
+    atcp_bool_t retry_exhausted; /* 未确认块已达上限，通知集成层重建链路 */
 } atcp_arq_sender_t;
 
 /* 接收端ARQ */
@@ -50,6 +56,9 @@ typedef struct {
 void atcp_arq_sender_init(atcp_arq_sender_t *s, int window_size,
                         uint32_t ack_timeout_ms, int max_ack_miss);
 atcp_status_t atcp_arq_sender_submit(atcp_arq_sender_t *s, const uint8_t *data, int len, uint16_t seq);
+atcp_status_t atcp_arq_sender_submit_flags(atcp_arq_sender_t *s, const uint8_t *data, int len,
+                                          uint16_t seq, uint8_t flags);
+int atcp_arq_sender_available(const atcp_arq_sender_t *s);
 atcp_bool_t atcp_arq_sender_window_full(const atcp_arq_sender_t *s);
 atcp_status_t atcp_arq_sender_get_next(atcp_arq_sender_t *s, atcp_arq_block_t *block_out);
 /* 处理 ACK：滑动窗口并基于被确认块采样 RTT（current_time_ms 用于 RTT 估算） */
