@@ -1,0 +1,120 @@
+<UserControl x:Class="SimControlCenter.SweepView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:SimControlCenter">
+    <ScrollViewer x:Name="Page" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid Height="{Binding ViewportHeight, ElementName=Page}" MinHeight="510">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="1.1*"/><RowDefinition/></Grid.RowDefinitions>
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="导出 CSV" Command="{Binding ExportCsvCommand}" Margin="0,0,10,0"/>
+                            <Button x:Name="StartSweep" Content="开始扫描" Style="{StaticResource Primary}" Command="{Binding RunSweepCommand}"
+                                    Visibility="{Binding CanSubmit, Converter={StaticResource Show}}"/>
+                            <Button Content="取消扫描" Command="{Binding StopSweepCommand}" Foreground="{StaticResource Danger}"
+                                    Visibility="{Binding IsSweeping, Converter={StaticResource Show}}"/>
+                        </StackPanel>
+                        <TextBlock Text="SNR 扫描" Style="{StaticResource Heading}"/>
+                        <TextBlock Text="{Binding SweepStatus}" Margin="16,0,10,0" Style="{StaticResource Hint}"/>
+                    </DockPanel>
+                    <Grid Margin="0,11,0,10" IsEnabled="{Binding CanSubmit}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/>
+                        </Grid.ColumnDefinitions>
+                        <DockPanel Margin="0,0,15,0">
+                            <TextBlock Text="起点 dB" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBox Text="{Binding SweepStartDb, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="起点 dB"/>
+                        </DockPanel>
+                        <DockPanel Grid.Column="1" Margin="0,0,15,0">
+                            <TextBlock Text="终点 dB" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBox Text="{Binding SweepStopDb, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="终点 dB"/>
+                        </DockPanel>
+                        <DockPanel Grid.Column="2" Margin="0,0,15,0">
+                            <TextBlock Text="步长 dB" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBox x:Name="StepInput" Text="{Binding SweepStepDb, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="步长 dB"/>
+                        </DockPanel>
+                        <DockPanel Grid.Column="3" Margin="0,0,15,0">
+                            <TextBlock Text="驻留 s" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBox Text="{Binding SweepDwellSec, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="驻留秒数"/>
+                        </DockPanel>
+                        <DockPanel Grid.Column="4">
+                            <TextBlock Text="净荷 B" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <ComboBox ItemsSource="{Binding PrbsSizes}" SelectedItem="{Binding PrbsPayloadBytes}"
+                                      AutomationProperties.Name="扫描净荷" ToolTip="{Binding SubmissionText}"/>
+                        </DockPanel>
+                    </Grid>
+                    <TextBlock Text="{Binding SweepHint}" TextWrapping="Wrap">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding SweepValid}" Value="False"><Setter Property="Foreground" Value="{StaticResource Danger}"/></DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <ProgressBar Value="{Binding SweepPercent, Mode=OneWay}" Height="4" Margin="0,11,0,0"/>
+                </StackPanel>
+            </Border>
+            <Border Style="{StaticResource Card}" Grid.Row="1" Margin="0,12" Padding="14,10">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                        <TextBlock Text="下行吞吐" Style="{StaticResource Heading}"/>
+                        <TextBlock Text="●  应用流" Foreground="{StaticResource Blue}" VerticalAlignment="Center" Margin="16,0,12,0"/>
+                        <TextBlock Text="●  PRBS 净荷" Foreground="{StaticResource Teal}" VerticalAlignment="Center"/>
+                        <TextBlock Text="{Binding SubmissionText}" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
+                    </DockPanel>
+                    <local:TracePlot x:Name="SweepPlot" Title="kbps"/>
+                </DockPanel>
+            </Border>
+            <Border Grid.Row="2" Style="{StaticResource Card}" Padding="6">
+                <Grid>
+                    <DataGrid x:Name="Results" ItemsSource="{Binding SweepResults}" IsReadOnly="True" AutoGenerateColumns="False"
+                              CanUserAddRows="False" CanUserReorderColumns="False" CanUserSortColumns="False"
+                              CanUserResizeRows="False" HeadersVisibility="Column" BorderThickness="0"
+                              RowHeight="30" MinColumnWidth="76" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#EFF3F7"
+                              Foreground="{StaticResource Ink}" Background="White" RowBackground="White" AlternatingRowBackground="#F8FAFC">
+                        <DataGrid.ColumnHeaderStyle>
+                            <Style TargetType="DataGridColumnHeader">
+                                <Setter Property="Background" Value="#EDF3F9"/>
+                                <Setter Property="Foreground" Value="#435F78"/>
+                                <Setter Property="Height" Value="34"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                                <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                                <Setter Property="FontSize" Value="12"/>
+                            </Style>
+                        </DataGrid.ColumnHeaderStyle>
+                        <DataGrid.Resources>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="TextAlignment" Value="Center"/>
+                                <Setter Property="VerticalAlignment" Value="Center"/>
+                            </Style>
+                        </DataGrid.Resources>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="目标 dB" Binding="{Binding TargetSnrDb}" Width="*"/>
+                            <DataGridTextColumn Header="实测 dB" Binding="{Binding LibSnrDb}" Width="*"/>
+                            <DataGridTextColumn Header="实发 QAM" Binding="{Binding QamOrder}" Width="*"/>
+                            <DataGridTextColumn Header="应用 kbps" Binding="{Binding GoodputKbps, StringFormat=F2}" Width="1.25*"/>
+                            <DataGridTextColumn Header="净荷 kbps" Binding="{Binding PayloadKbps, StringFormat=F2}" Width="1.25*"/>
+                            <DataGridTextColumn Header="重传" Binding="{Binding Retransmits}" Width=".75*"/>
+                            <DataGridTextColumn Header="序号缺口" Binding="{Binding SeqGaps}" Width="*"/>
+                            <DataGridTextColumn Header="交付 BER" Binding="{Binding BerText}" Width="1.2*"/>
+                            <DataGridTextColumn Header="削波" Binding="{Binding ClippedSamples}" Width=".75*"/>
+                            <DataGridTextColumn Header="时长 ms" Binding="{Binding ElapsedMs}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Text="每个测点驻留结束后，结果会出现在这里。" HorizontalAlignment="Center" Margin="0,32,0,0">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding SweepResults.Count}" Value="0"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </Grid>
+            </Border>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

@@ -1,0 +1,132 @@
+<UserControl x:Class="SimControlCenter.MonitorView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:SimControlCenter">
+    <UserControl.Resources>
+        <DataTemplate x:Key="Endpoint">
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel>
+                        <TextBlock Text="{Binding Title}" Style="{StaticResource Heading}"/>
+                        <TextBlock Text="{Binding State}" HorizontalAlignment="Right" VerticalAlignment="Center" FontWeight="SemiBold">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Connected}" Value="True"><Setter Property="Foreground" Value="{StaticResource Teal}"/></DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </DockPanel>
+                    <UniformGrid Columns="3" Margin="0,15,0,12">
+                        <StackPanel>
+                            <TextBlock Text="{Binding Direction}" Style="{StaticResource Hint}" ToolTip="最近约 0.5 秒应用层收取的比特率"/>
+                            <TextBlock Text="{Binding Rate}" FontWeight="SemiBold" FontSize="19" Margin="0,3,0,0">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{StaticResource Blue}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsUpper}" Value="True"><Setter Property="Foreground" Value="{StaticResource Teal}"/></DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </StackPanel>
+                        <StackPanel ToolTip="{Binding SnrAverage}">
+                            <TextBlock Text="接收 SNR" Style="{StaticResource Hint}"/>
+                            <TextBlock Text="{Binding Snr}" FontWeight="SemiBold" FontSize="19" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <StackPanel>
+                            <TextBlock Text="平均 RTT" Style="{StaticResource Hint}"/>
+                            <TextBlock Text="{Binding Rtt}" FontWeight="SemiBold" FontSize="19" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </UniformGrid>
+                    <UniformGrid Columns="2">
+                        <StackPanel Margin="0,0,10,0">
+                            <TextBlock Text="{Binding QualityText}" Style="{StaticResource Hint}"/>
+                            <ProgressBar Value="{Binding Quality, Mode=OneWay}" Foreground="{StaticResource Teal}" Margin="0,6,0,0"/>
+                        </StackPanel>
+                        <StackPanel Margin="10,0,0,0">
+                            <TextBlock Text="{Binding Signal}" Style="{StaticResource Hint}"/>
+                            <ProgressBar Value="{Binding SignalPercent, Mode=OneWay}" Margin="0,6,0,0"/>
+                        </StackPanel>
+                    </UniformGrid>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+        <DataTemplate x:Key="Details">
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="{Binding Title, StringFormat='{}{0}  /  诊断'}" Style="{StaticResource Heading}" Margin="0,0,0,7"/>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="连接平均吞吐" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Throughput}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="应用收取" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Data}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="发送调制" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Modulation}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="协议码字" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Frames}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="解码失败" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Decode}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="时钟与重连" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Timing}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="实例诊断" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Diagnostics}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="PRBS 帧" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding PrbsStats}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4">
+                        <TextBlock Text="交付 BER" Style="{StaticResource Hint}" Width="96"/>
+                        <TextBlock Text="{Binding Ber}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+    </UserControl.Resources>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <ContentControl ContentTemplate="{StaticResource Endpoint}" Content="{Binding Metrics.Upper}"/>
+                <ContentControl Grid.Column="2" ContentTemplate="{StaticResource Endpoint}" Content="{Binding Metrics.Lower}"/>
+            </Grid>
+            <Border Style="{StaticResource Card}" Margin="0,13">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,12">
+                        <TextBlock Text="双向趋势" Style="{StaticResource Heading}" Margin="0,0,18,0"/>
+                        <CheckBox x:Name="Freeze" DockPanel.Dock="Right" Content="冻结曲线" ToolTip="仅暂停图形刷新，仿真继续运行"/>
+                        <TextBlock Text="●  PC → MCU  下行" Foreground="{StaticResource Blue}" VerticalAlignment="Center" Margin="0,0,18,0"/>
+                        <TextBlock Text="●  MCU → PC  上行" Foreground="{StaticResource Teal}" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <Grid Height="157">
+                        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                        <local:TracePlot x:Name="Goodput" Title="接收吞吐  /  kbps"/>
+                        <local:TracePlot x:Name="Snr" Grid.Column="2" Title="接收 SNR  /  dB"/>
+                    </Grid>
+                    <TextBlock Text="{Binding Metrics.ChannelStats}" Style="{StaticResource Hint}" Margin="0,10,0,0"/>
+                </StackPanel>
+            </Border>
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <ContentControl ContentTemplate="{StaticResource Details}" Content="{Binding Metrics.Upper}"/>
+                <ContentControl Grid.Column="2" ContentTemplate="{StaticResource Details}" Content="{Binding Metrics.Lower}"/>
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

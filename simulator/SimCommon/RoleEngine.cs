@@ -40,6 +40,7 @@ public readonly record struct RoleSnapshot(
     public AtcpDiagnostics Diagnostics { get; init; }
     public long TimeMs { get; init; }
     public long ReceivedBytes { get; init; }
+    public long PrbsPayloadReceived { get; init; }
 }
 
 /// <summary>上/下位机引擎基类。</summary>
@@ -73,6 +74,7 @@ public abstract class RoleEngine : IDisposable
     private long _appSent;
     private long _appReceived;
     private long _rxBytesTotal;
+    private long _prbsPayloadReceived;
 
     // 吞吐（goodput）计算
     private long _lastGpBytes;
@@ -141,7 +143,7 @@ public abstract class RoleEngine : IDisposable
         if (_inst != IntPtr.Zero) throw new InvalidOperationException("引擎已初始化。");
         _ownerThreadId = Environment.CurrentManagedThreadId;
         _lastGpTime = _channel.TimeMs;
-        _lastGpBytes = _rxBytesTotal = _appSent = _appReceived = 0;
+        _lastGpBytes = _rxBytesTotal = _prbsPayloadReceived = _appSent = _appReceived = 0;
         _goodputBps = 0;
         _prbs.Reset();
         _prbsPending = false;
@@ -265,7 +267,7 @@ public abstract class RoleEngine : IDisposable
             if (status != AtcpStatus.Ok) throw new IOException($"读取应用流失败 ({status})");
             if (n == 0) break;
             _rxBytesTotal += (long)n;
-            _decoder.Feed(_receive.AsSpan(0, (int)n));
+            _prbsPayloadReceived += _decoder.Feed(_receive.AsSpan(0, (int)n));
         }
 
         if (_message == null)
@@ -534,7 +536,8 @@ public abstract class RoleEngine : IDisposable
             ts.TxRms, ts.RxRms, _goodputBps,
             IsPrbsLike, _prbs.Snapshot())
         {
-            Diagnostics = diagnostics, TimeMs = now, ReceivedBytes = rxBytes
+            Diagnostics = diagnostics, TimeMs = now, ReceivedBytes = rxBytes,
+            PrbsPayloadReceived = _prbsPayloadReceived
         };
         var file = new FileTransferSnapshot(
             _ticket != null, _fileTx.Name, _fileTx.FileLength, _fileSubmitted,

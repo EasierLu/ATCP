@@ -1,0 +1,68 @@
+<UserControl x:Class="SimControlCenter.ProfileView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:SimControlCenter">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
+            <Border Style="{StaticResource Card}">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button Content="恢复默认" Style="{StaticResource Subtle}" Command="{Binding ResetProfileCommand}"/>
+                        <Button Content="撤销修改" Margin="6,0,8,0" Command="{Binding RevertProfileCommand}"
+                                Visibility="{Binding IsRunning, Converter={StaticResource Show}}"/>
+                        <Button Style="{StaticResource Primary}" Content="应用并重连" Command="{Binding ApplyProfileCommand}"
+                                Visibility="{Binding IsRunning, Converter={StaticResource Show}}"/>
+                    </StackPanel>
+                    <StackPanel>
+                        <TextBlock Text="{Binding ProfileSummary}" Style="{StaticResource Heading}" TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding ProfileTip}" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,6,8,0"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+            <Grid Margin="0,14">
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="音频时钟" Style="{StaticResource Heading}" Margin="0,0,0,18"/>
+                        <DockPanel>
+                            <TextBlock Text="采样率 (Hz)" Width="143" VerticalAlignment="Center"/>
+                            <ComboBox ItemsSource="{Binding SampleRates}" SelectedItem="{Binding SelectedSampleRate}" AutomationProperties.Name="采样率"/>
+                        </DockPanel>
+                        <CheckBox Content="使用连续采样" IsChecked="{Binding SampleClock}" Margin="0,18,0,4"/>
+                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="按虚拟时钟每轮推进 10 ms，适合比较传输速率。关闭时使用快速回环，吞吐按电脑运行时间计算。"/>
+                        <DockPanel Margin="0,18,0,7" IsEnabled="{Binding SampleClock}">
+                            <TextBlock Text="下位机时钟 (ppm)" Width="143" VerticalAlignment="Center"/>
+                            <ComboBox ItemsSource="{Binding ClockOffsets}" SelectedItem="{Binding ClockOffsetPpm}" AutomationProperties.Name="下位机时钟偏差"/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="仅连续采样生效。正值表示 MCU 采样时钟比 PC 快。"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="2" Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="调制与带宽" Style="{StaticResource Heading}" Margin="0,0,0,18"/>
+                        <DockPanel>
+                            <TextBlock Text="子载波数量" Width="125" VerticalAlignment="Center"/>
+                            <ComboBox ItemsSource="{Binding CarrierCounts}" SelectedItem="{Binding SelectedCarriers}" AutomationProperties.Name="子载波数量"/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource Hint}" Margin="0,7,0,18" TextWrapping="Wrap"
+                                   Text="默认 199 个。204 和 227 个需要更宽的模拟带宽。"/>
+                        <DockPanel>
+                            <TextBlock Text="QAM 阶数" Width="125" VerticalAlignment="Center"/>
+                            <ComboBox ItemsSource="{Binding QamOrders}" SelectedItem="{Binding SelectedQamOrder}" AutomationProperties.Name="调制阶数"/>
+                        </DockPanel>
+                        <CheckBox Content="自适应调制" IsChecked="{Binding AdaptiveRate}" Margin="0,16,0,4"/>
+                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
+                                   Text="开启时从所选阶数起步，并根据信道调整。关闭后固定使用所选阶数。2048 和 4096 阶仅供实验。"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="下一次连接" Style="{StaticResource Heading}"/>
+                    <TextBlock Text="{Binding ProfilePreview}" Foreground="{StaticResource Blue}" FontSize="15" Margin="0,7,0,5"/>
+                    <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="连接参数由两端共用。噪声、衰落和 ADC 可在“信道与频谱”页实时调整，收发文件和切换测试流量不需要重连。"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

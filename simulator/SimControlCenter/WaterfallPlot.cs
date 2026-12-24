@@ -32,6 +32,13 @@ public sealed class WaterfallPlot : FrameworkElement
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.Linear);
     }
 
+    public void Clear()
+    {
+        _bmp = null;
+        _pixels = [];
+        InvalidateVisual();
+    }
+
     private void EnsureBitmap()
     {
         if (_bmp != null) return;

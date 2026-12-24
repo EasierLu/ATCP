@@ -1,0 +1,292 @@
+<UserControl x:Class="SimControlCenter.TransferView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <Style x:Key="DropCard" TargetType="Border" BasedOn="{StaticResource Card}">
+            <Setter Property="AllowDrop" Value="True"/>
+            <Setter Property="Padding" Value="16,13"/>
+            <EventSetter Event="PreviewDragOver" Handler="OnFileDrag"/>
+            <EventSetter Event="PreviewDragLeave" Handler="OnFileLeave"/>
+            <EventSetter Event="PreviewDrop" Handler="OnFileDrop"/>
+            <Style.Triggers>
+                <Trigger Property="Tag" Value="drag">
+                    <Setter Property="Background" Value="#E7F5FF"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource Blue}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="Choose" TargetType="Button">
+            <Setter Property="MinHeight" Value="50"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Margin" Value="0,12,0,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid>
+                            <Rectangle x:Name="Outline" RadiusX="7" RadiusY="7" StrokeThickness="1.2" StrokeDashArray="4 3"
+                                       Stroke="{TemplateBinding BorderBrush}" Fill="{TemplateBinding Background}"/>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
+                                <TextBlock Text="&#xE8E5;" Style="{StaticResource Icon}" FontSize="18" Margin="0,0,9,0"/>
+                                <TextBlock Text="选择文件" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Text="或拖到这里，可多选" Foreground="{StaticResource Muted}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Outline" Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource TemplatedParent}}"/>
+                                <Setter TargetName="Outline" Property="StrokeThickness" Value="2"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Outline" Property="Stroke" Value="{StaticResource Blue}"/>
+                                <Setter TargetName="Outline" Property="StrokeThickness" Value="2"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Outline" Property="Fill" Value="#D5E6F8"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="TaskAction" TargetType="Button" BasedOn="{StaticResource Subtle}">
+            <Setter Property="Foreground" Value="{StaticResource Blue}"/>
+            <Setter Property="Padding" Value="8,5"/>
+        </Style>
+        <DataTemplate x:Key="TaskRow">
+            <Border BorderBrush="#E6EDF4" BorderThickness="0,0,0,1" Padding="16,10,10,10">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="98"/><ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="88"/><ColumnDefinition Width="138"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding Direction}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Foreground" Value="{StaticResource Teal}"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Downlink}" Value="True"><Setter Property="Foreground" Value="{StaticResource Blue}"/></DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding PercentLabel}" Foreground="{StaticResource Muted}"
+                                       FontSize="12" Margin="10,0,0,0" Visibility="{Binding Visibility, ElementName=Progress}"/>
+                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding PathHint}"/>
+                        </DockPanel>
+                        <Grid x:Name="Progress" Margin="0,6,0,4" ToolTip="浅色表示本地提交，深色表示接收进度">
+                            <Grid.Style>
+                                <Style TargetType="Grid">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Finished}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Grid.Style>
+                            <ProgressBar Value="{Binding SubmittedPercent, Mode=OneWay}" Foreground="#B3CDE8"/>
+                            <ProgressBar Value="{Binding Percent, Mode=OneWay}" Background="Transparent">
+                                <ProgressBar.Style>
+                                    <Style TargetType="ProgressBar" BasedOn="{StaticResource {x:Type ProgressBar}}">
+                                        <Setter Property="Foreground" Value="{StaticResource Teal}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Downlink}" Value="True"><Setter Property="Foreground" Value="{StaticResource Blue}"/></DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </ProgressBar.Style>
+                            </ProgressBar>
+                        </Grid>
+                        <TextBlock Text="{Binding Detail}" Margin="0,2,0,0" Style="{StaticResource Hint}" ToolTip="{Binding Detail}"/>
+                    </StackPanel>
+                    <Border Grid.Column="2" Padding="7,4" CornerRadius="5" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Background" Value="#EEF3F8"/>
+                                <Setter Property="TextElement.Foreground" Value="{StaticResource Muted}"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Completed}" Value="True">
+                                        <Setter Property="Background" Value="#E2F6EF"/>
+                                        <Setter Property="TextElement.Foreground" Value="#097057"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding HasError}" Value="True">
+                                        <Setter Property="Background" Value="#FFEBE7"/>
+                                        <Setter Property="TextElement.Foreground" Value="{StaticResource Danger}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <TextBlock Text="{Binding Status}" FontSize="12" FontWeight="SemiBold"/>
+                    </Border>
+                    <StackPanel Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <Button Content="{Binding PauseLabel}" Command="{Binding PauseCommand}" Style="{StaticResource TaskAction}"
+                                Visibility="{Binding CanPause, Converter={StaticResource Show}}"/>
+                        <Button Content="取消" Command="{Binding CancelCommand}" Style="{StaticResource Subtle}"
+                                Visibility="{Binding CanCancel, Converter={StaticResource Show}}"/>
+                        <Button Content="定位" Command="{Binding RevealCommand}" Style="{StaticResource TaskAction}"
+                                ToolTip="{Binding SavedPath}" Visibility="{Binding Completed, Converter={StaticResource Show}}"/>
+                        <Button Content="{Binding RetryLabel}" Command="{Binding RetryCommand}" Style="{StaticResource TaskAction}"
+                                Visibility="{Binding Finished, Converter={StaticResource Show}}"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </DataTemplate>
+    </UserControl.Resources>
+    <ScrollViewer x:Name="Page" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid Height="{Binding ViewportHeight, ElementName=Page}" MinHeight="408">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <Border x:Name="DownZone" Style="{StaticResource DropCard}">
+                    <StackPanel>
+                        <DockPanel>
+                            <Border Width="44" Height="44" Background="#E9F1FF" CornerRadius="10" Margin="0,0,12,0">
+                                <Path Stroke="{StaticResource Blue}" StrokeThickness="1.9" StrokeLineJoin="Round"
+                                      Data="M1 1 H25 V17 H1 Z M13 17 V22 M7 22 H19 M5 13 H21"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Metrics.DownloadRate}" Foreground="{StaticResource Blue}" FontSize="16"
+                                           FontWeight="SemiBold" HorizontalAlignment="Right"/>
+                                <TextBlock Text="{Binding DownlinkCount}" Style="{StaticResource Hint}" HorizontalAlignment="Right" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="PC  →  MCU" Style="{StaticResource Heading}" FontSize="18"/>
+                                <TextBlock Text="上位机发送，下位机接收" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                        <Button x:Name="ChooseDown" Command="{Binding SendUpperFileCommand}" AutomationProperties.Name="选择文件从 PC 发送到 MCU"
+                                Style="{StaticResource Choose}" Background="#F3F7FF" Foreground="{StaticResource Blue}"
+                                BorderBrush="#91B2ED" ToolTip="从 PC 发往 MCU  ·  Ctrl + O"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="2" x:Name="UpZone" Style="{StaticResource DropCard}">
+                    <StackPanel>
+                        <DockPanel>
+                            <Border Width="44" Height="44" Background="#DEF6F0" CornerRadius="10" Margin="0,0,12,0">
+                                <Path Stroke="{StaticResource Teal}" StrokeThickness="1.8" StrokeLineJoin="Round"
+                                      Data="M4 4 H22 V22 H4 Z M9 9 H17 V17 H9 Z M8 0 V4 M13 0 V4 M18 0 V4 M8 22 V26 M13 22 V26 M18 22 V26 M0 8 H4 M0 13 H4 M0 18 H4 M22 8 H26 M22 13 H26 M22 18 H26"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Metrics.UploadRate}" Foreground="{StaticResource Teal}" FontSize="16"
+                                           FontWeight="SemiBold" HorizontalAlignment="Right"/>
+                                <TextBlock Text="{Binding UplinkCount}" Style="{StaticResource Hint}" HorizontalAlignment="Right" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="MCU  →  PC" Style="{StaticResource Heading}" FontSize="18"/>
+                                <TextBlock Text="下位机发送，上位机接收" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                        <Button x:Name="ChooseUp" Command="{Binding SendLowerFileCommand}" AutomationProperties.Name="选择文件从 MCU 发送到 PC"
+                                Style="{StaticResource Choose}" Background="#EFFAF7" Foreground="{StaticResource Teal}"
+                                BorderBrush="#79BFB2" ToolTip="从 MCU 发往 PC  ·  Ctrl + Shift + O"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+            <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,13" Padding="0">
+                <Grid>
+                    <Grid.RowDefinitions><RowDefinition Height="49"/><RowDefinition/></Grid.RowDefinitions>
+                    <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="16,0,10,0">
+                        <DockPanel>
+                            <TextBlock Text="文件传输" Style="{StaticResource Heading}"/>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <Button Style="{StaticResource Subtle}" Command="{Binding OpenFolderCommand}" ToolTip="{Binding SaveDirectory}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="&#xE8B7;" Style="{StaticResource Icon}"/>
+                                        <TextBlock Text="打开接收目录" Margin="0,0,5,0"/>
+                                        <TextBlock Text="{Binding FolderName}" MaxWidth="150" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Blue}"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button Content="更改" Command="{Binding ChooseFolderCommand}" Style="{StaticResource Subtle}"
+                                        ToolTip="没有在途文件时可选择新的接收目录" ToolTipService.ShowOnDisabled="True"/>
+                                <Border Background="{StaticResource Line}" Width="1" Height="16" Margin="6,0"/>
+                                <Button Content="清除记录" Command="{Binding ClearFinishedCommand}" Style="{StaticResource Subtle}"
+                                        ToolTip="只清除已结束的记录，保留磁盘上的文件"/>
+                            </StackPanel>
+                            <TextBlock Text="{Binding QueueSummary}" Style="{StaticResource Hint}" Margin="14,0,5,0"/>
+                        </DockPanel>
+                    </Border>
+                    <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center">
+                        <StackPanel.Style>
+                            <Style TargetType="StackPanel">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasTransfers}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </StackPanel.Style>
+                        <Path Data="M0 10 L6 0 H30 L36 10 V22 H0 Z M0 10 H10 L14 15 H22 L26 10 H36"
+                              Stroke="#9CB3C9" StrokeThickness="1.8" StrokeLineJoin="Round" HorizontalAlignment="Center"/>
+                        <TextBlock Text="暂无传输任务" HorizontalAlignment="Center" FontSize="14" FontWeight="SemiBold" Margin="0,9,0,4"/>
+                        <TextBlock Text="将文件拖到上方任一方向。每个方向可排队 8 个文件，接收后自动校验 SHA-256。" Style="{StaticResource Hint}"/>
+                    </StackPanel>
+                    <ListBox x:Name="FileList" Grid.Row="1" ItemsSource="{Binding Transfers}" Background="Transparent" BorderThickness="0"
+                             Visibility="{Binding HasTransfers, Converter={StaticResource Show}}" ItemTemplate="{StaticResource TaskRow}"
+                             HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             VirtualizingPanel.VirtualizationMode="Recycling">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="Template"><Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border x:Name="Body" Background="Transparent"><ContentPresenter/></Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Body" Property="Background" Value="#F8FAFC"/></Trigger>
+                                            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Body" Property="Background" Value="#F0F6FF"/></Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value></Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                    </ListBox>
+                </Grid>
+            </Border>
+            <Border Grid.Row="2" Style="{StaticResource Card}" Padding="16,13">
+                <StackPanel>
+                    <DockPanel>
+                        <TextBlock Text="文本回显" Style="{StaticResource Heading}" Margin="0,0,18,0"/>
+                        <ComboBox ItemsSource="{Binding TextDirections}" SelectedIndex="{Binding TextDirection}" Width="122"
+                                  IsEnabled="{Binding CanSubmit}" AutomationProperties.Name="文本发送方向"/>
+                        <Button DockPanel.Dock="Right" Command="{Binding SendTextCommand}" Width="92" Content="发送" ToolTip="发送并等待回显  Enter"
+                                Style="{StaticResource Primary}" Margin="10,0,0,0"/>
+                        <Grid Margin="10,0,0,0">
+                            <TextBox x:Name="MessageBox" Text="{Binding Message, UpdateSourceTrigger=PropertyChanged}" Padding="9,4,100,4"
+                                     AutomationProperties.Name="输入回显文本" IsEnabled="{Binding CanSubmit}">
+                                <TextBox.InputBindings><KeyBinding Key="Enter" Command="{Binding SendTextCommand}"/></TextBox.InputBindings>
+                            </TextBox>
+                            <TextBlock IsHitTestVisible="False" Text="输入文本，按 Enter 发送" Margin="12,0" VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers><DataTrigger Binding="{Binding Message}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                            <TextBlock Text="{Binding MessageLength, StringFormat='{}{0} / 1024 B'}" HorizontalAlignment="Right" Margin="0,0,10,0" IsHitTestVisible="False">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding MessageTooLong}" Value="True">
+                                                <Setter Property="Foreground" Value="{StaticResource Danger}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </DockPanel>
+                    <TextBlock Margin="0,8,0,0" ToolTip="{Binding LastEcho}">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                <Setter Property="Text" Value="{Binding LastEcho}"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding LastEcho}" Value="">
+                                        <Setter Property="Text" Value="对端收到后会原样发回。最新回显显示在这里，历史消息可在日志中查看。"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </StackPanel>
+            </Border>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

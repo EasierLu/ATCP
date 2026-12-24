@@ -13,7 +13,7 @@ public partial class App : Application
         Func<bool>? test = null;
         if (e.Args.Contains("--selftest"))
             test = () => SelfTest.Run(TimeSpan.FromSeconds(e.Args.Contains("--long") ? 30 : 20));
-        else if (e.Args.Contains("--uitest")) test = SelfTest.RunUiTest;
+        else if (e.Args.Contains("--uitest")) test = () => SelfTest.RunUiTest(e.Args.Contains("--capture"));
         else if (e.Args.Contains("--channeltest")) test = SelfTest.RunChannelTest;
         else if (e.Args.Contains("--filetest")) test = () => SelfTest.RunFileTest();
         else if (e.Args.Contains("--livetest")) test = SelfTest.RunLiveTest;

@@ -44,15 +44,20 @@ internal sealed class SimFrame
         _needed = HeaderBytes;
     }
 
-    internal void Feed(ReadOnlySpan<byte> input)
+    // 统计本次读取中的 PRBS 正文字节。跨驻留窗口时不能把前一档的半帧算到下一档。
+    internal int Feed(ReadOnlySpan<byte> input)
     {
+        int payloadBytes = 0;
         while (!input.IsEmpty)
         {
             int n = Math.Min(_needed - _used, input.Length);
+            if (_used >= HeaderBytes &&
+                BinaryPrimitives.ReadUInt16BigEndian(_buffer) == (ushort)RecordKind.Prbs)
+                payloadBytes += n;
             input[..n].CopyTo(_buffer.AsSpan(_used));
             _used += n;
             input = input[n..];
-            if (_used < _needed) return;
+            if (_used < _needed) break;
 
             var kind = (RecordKind)BinaryPrimitives.ReadUInt16BigEndian(_buffer);
             if (_used == HeaderBytes)
@@ -74,5 +79,6 @@ internal sealed class SimFrame
             _onRecord(kind, id, _buffer.AsSpan(0, _used));
             Reset();
         }
+        return payloadBytes;
     }
 }

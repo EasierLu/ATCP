@@ -1,0 +1,195 @@
+<UserControl x:Class="SimControlCenter.ChannelView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:SimControlCenter">
+    <UserControl.Resources>
+        <Style x:Key="Section" TargetType="TextBlock" BasedOn="{StaticResource Heading}">
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="Margin" Value="0,15,0,6"/>
+        </Style>
+        <Style TargetType="Slider">
+            <Setter Property="Margin" Value="0,3,0,4"/>
+            <Setter Property="IsMoveToPointEnabled" Value="True"/>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="Preset" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Padding" Value="4,4"/>
+            <Setter Property="Margin" Value="2"/>
+            <Setter Property="FontSize" Value="12"/>
+            <EventSetter Event="Click" Handler="PresetClicked"/>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="322"/><ColumnDefinition Width="13"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Border Style="{StaticResource Card}" Padding="2">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="12,12,11,16" IsEnabled="{Binding CanControlChannel}">
+                    <DockPanel>
+                        <TextBlock Text="实时信道" Style="{StaticResource Heading}"/>
+                        <CheckBox Content="施加损伤" IsChecked="{Binding ChannelEnabled}" HorizontalAlignment="Right" ToolTip="关闭后信道和 ADC 直通，采样时钟配置保持不变"/>
+                    </DockPanel>
+                    <UniformGrid Columns="2" Margin="-2,9,-2,2">
+                        <Button Content="清晰  40 dB" Tag="Clean" Style="{StaticResource Preset}"/>
+                        <Button Content="室内  28 dB" Tag="MildIndoor" Style="{StaticResource Preset}"/>
+                        <Button Content="城市  20 dB" Tag="UrbanMultipath" Style="{StaticResource Preset}"/>
+                        <Button Content="强干扰  12 dB" Tag="Harsh" Style="{StaticResource Preset}"/>
+                    </UniformGrid>
+                    <StackPanel IsEnabled="{Binding ChannelEnabled}">
+                        <DockPanel Margin="0,13,0,4">
+                            <CheckBox Content="白噪声 AWGN" IsChecked="{Binding AwgnEnabled}"/>
+                            <TextBlock Text="{Binding SnrDb, StringFormat='{}{0:F1} dB'}" FontWeight="SemiBold" Foreground="{StaticResource Blue}"
+                                       HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <Slider x:Name="NoiseSlider" Minimum="0" Maximum="60" Value="{Binding SnrDb}" TickFrequency=".5" SmallChange=".5"
+                                IsEnabled="{Binding AwgnEnabled}" AutomationProperties.Name="目标信噪比 dB"/>
+                        <DockPanel>
+                            <TextBlock Text="0 dB  强噪声" Style="{StaticResource Hint}"/>
+                            <TextBlock Text="60 dB  无附加噪声" Style="{StaticResource Hint}" HorizontalAlignment="Right"/>
+                        </DockPanel>
+                        <TextBlock Text="多径与衰落" Style="{StaticResource Section}"/>
+                        <CheckBox Content="启用多径" IsChecked="{Binding MultipathEnabled}"/>
+                        <TextBlock Text="{Binding TapText}" Style="{StaticResource Hint}" TextWrapping="Wrap"
+                                   Visibility="{Binding MultipathEnabled, Converter={StaticResource Show}}" Margin="0,3,0,6"/>
+                        <CheckBox Content="慢衰落" IsChecked="{Binding FadingEnabled}"/>
+                        <StackPanel Visibility="{Binding FadingEnabled, Converter={StaticResource Show}}" Margin="0,5,0,4">
+                            <ComboBox ItemsSource="{Binding FadingTypes}" SelectedValuePath="Value" SelectedValue="{Binding SelectedFadingType}" AutomationProperties.Name="衰落类型"/>
+                            <TextBlock Text="{Binding DopplerHz, StringFormat='多普勒  {0:F1} Hz'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="0" Maximum="100" Value="{Binding DopplerHz}" IsSnapToTickEnabled="True"
+                                    TickFrequency="0.1" SmallChange="0.1" AutomationProperties.Name="多普勒"/>
+                            <StackPanel>
+                                <StackPanel.Style>
+                                    <Style TargetType="StackPanel">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding SelectedFadingType}" Value="Rician"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </StackPanel.Style>
+                            <TextBlock Text="{Binding RicianKdB, StringFormat='莱斯 K  {0:F1} dB'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="0" Maximum="20" Value="{Binding RicianKdB}" IsSnapToTickEnabled="True"
+                                    TickFrequency="0.1" SmallChange="0.1" AutomationProperties.Name="莱斯 K"/>
+                            </StackPanel>
+                        </StackPanel>
+                        <TextBlock Text="时钟与幅度" Style="{StaticResource Section}"/>
+                        <CheckBox Content="相位噪声" IsChecked="{Binding PhaseNoiseEnabled}"/>
+                        <StackPanel Visibility="{Binding PhaseNoiseEnabled, Converter={StaticResource Show}}">
+                            <TextBlock Text="{Binding PhaseNoiseStdDeg, StringFormat='相位噪声 σ  {0:F1}°'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="0" Maximum="15" Value="{Binding PhaseNoiseStdDeg}" IsSnapToTickEnabled="True"
+                                    TickFrequency="0.1" SmallChange="0.1" AutomationProperties.Name="相位噪声 σ"/>
+                        </StackPanel>
+                        <CheckBox Content="时钟抖动" IsChecked="{Binding JitterEnabled}"/>
+                        <StackPanel Visibility="{Binding JitterEnabled, Converter={StaticResource Show}}">
+                            <TextBlock Text="{Binding JitterPpm, StringFormat='抖动幅度  {0:F0} ppm'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="0" Maximum="300" Value="{Binding JitterPpm}" IsSnapToTickEnabled="True"
+                                    TickFrequency="1" SmallChange="1" AutomationProperties.Name="抖动幅度"/>
+                        </StackPanel>
+                        <CheckBox Content="幅度失真" IsChecked="{Binding DistortionEnabled}"/>
+                        <StackPanel Visibility="{Binding DistortionEnabled, Converter={StaticResource Show}}">
+                            <TextBlock Text="{Binding GainDb, StringFormat='增益  {0:F1} dB'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="-6" Maximum="12" Value="{Binding GainDb}" IsSnapToTickEnabled="True"
+                                    TickFrequency="0.1" SmallChange="0.1" AutomationProperties.Name="增益"/>
+                            <TextBlock Text="{Binding SaturationLevel, StringFormat='软饱和电平  {0:F2}'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="0.1" Maximum="2" Value="{Binding SaturationLevel}" IsSnapToTickEnabled="True"
+                                    TickFrequency="0.01" SmallChange="0.01" AutomationProperties.Name="软饱和电平"/>
+                            <TextBlock Text="{Binding DcOffset, StringFormat='直流偏置  {0:F3}'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="-0.2" Maximum="0.2" Value="{Binding DcOffset}" IsSnapToTickEnabled="True"
+                                    TickFrequency="0.001" SmallChange="0.001" AutomationProperties.Name="直流偏置"/>
+                        </StackPanel>
+                        <CheckBox Content="自动增益 AGC" IsChecked="{Binding AgcEnabled}"/>
+                        <StackPanel Visibility="{Binding AgcEnabled, Converter={StaticResource Show}}">
+                            <TextBlock Text="{Binding AgcTarget, StringFormat='目标幅度  {0:F2}'}" Style="{StaticResource Hint}" Margin="0,5,0,2"/>
+                            <Slider Minimum="0.1" Maximum="1" Value="{Binding AgcTarget}" IsSnapToTickEnabled="True"
+                                    TickFrequency="0.01" SmallChange="0.01" AutomationProperties.Name="目标幅度"/>
+                            <TextBlock Text="{Binding Metrics.AgcText}" Style="{StaticResource Hint}"/>
+                        </StackPanel>
+                        <TextBlock Text="采样与量化" Style="{StaticResource Section}"/>
+                        <UniformGrid Columns="3">
+                            <StackPanel Margin="0,0,6,0">
+                                <TextBlock Text="ADC 位深" Style="{StaticResource Hint}" Margin="0,0,0,5"/>
+                                <ComboBox ItemsSource="{Binding AdcBitOptions}" SelectedItem="{Binding AdcBits}" AutomationProperties.Name="ADC 位深"/>
+                            </StackPanel>
+                            <StackPanel Margin="3,0">
+                                <TextBlock Text="增益 (倍)" Style="{StaticResource Hint}" Margin="0,0,0,5"/>
+                                <ComboBox ItemsSource="{Binding AdcGainOptions}" SelectedItem="{Binding AdcGain}" AutomationProperties.Name="ADC 增益">
+                                    <ComboBox.Style>
+                                        <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding AdcBits}" Value="0"><Setter Property="IsEnabled" Value="False"/></DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </ComboBox.Style>
+                                </ComboBox>
+                            </StackPanel>
+                            <StackPanel Margin="6,0,0,0">
+                                <TextBlock Text="过采样" Style="{StaticResource Hint}" Margin="0,0,0,5"/>
+                                <ComboBox ItemsSource="{Binding OversampleFactors}" SelectedItem="{Binding SelectedOversample}" AutomationProperties.Name="过采样倍数"/>
+                            </StackPanel>
+                        </UniformGrid>
+                        <TextBlock Text="ADC 设为 0 时保留浮点采样。" Style="{StaticResource Hint}" Margin="0,7,0,0"/>
+                        <TextBlock Text="{Binding Metrics.AdcClipText}" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+        <ScrollViewer Grid.Column="2" x:Name="Page" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <Grid Height="{Binding ViewportHeight, ElementName=Page}" MinHeight="416">
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="36"/></Grid.RowDefinitions>
+                <Border Grid.Column="0" Style="{StaticResource Card}" Padding="12">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/><RowDefinition/><RowDefinition/><RowDefinition Height="1.1*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Margin="0,0,0,9">
+                            <TextBlock Text="PC → MCU   下行" Style="{StaticResource Heading}" Foreground="{StaticResource Blue}"/>
+                            <TextBlock Text="{Binding Metrics.DownlinkInfo}" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
+                        </StackPanel>
+                        <local:TracePlot x:Name="DlWave" Grid.Row="1" Title="时域波形" Margin="0,0,0,8"/>
+                        <local:TracePlot x:Name="DlSpectrum" Grid.Row="2" Title="幅度谱  /  dB" Margin="0,0,0,8"/>
+                        <local:WaterfallPlot x:Name="DlWaterfall" Grid.Row="3" Title="频谱瀑布  ·  最新在上"/>
+                        <DockPanel Grid.Row="4" Margin="0,5,0,0">
+                            <TextBlock Text="0 Hz" Style="{StaticResource Hint}"/>
+                            <TextBlock x:Name="DlNyquist" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
+                        </DockPanel>
+                    </Grid>
+                </Border>
+                <Border Grid.Column="2" Style="{StaticResource Card}" Padding="12">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/><RowDefinition/><RowDefinition/><RowDefinition Height="1.1*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Margin="0,0,0,9">
+                            <TextBlock Text="MCU → PC   上行" Style="{StaticResource Heading}" Foreground="{StaticResource Teal}"/>
+                            <TextBlock Text="{Binding Metrics.UplinkInfo}" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
+                        </StackPanel>
+                        <local:TracePlot x:Name="UlWave" Grid.Row="1" Title="时域波形" Margin="0,0,0,8"/>
+                        <local:TracePlot x:Name="UlSpectrum" Grid.Row="2" Title="幅度谱  /  dB" Margin="0,0,0,8"/>
+                        <local:WaterfallPlot x:Name="UlWaterfall" Grid.Row="3" Title="频谱瀑布  ·  最新在上"/>
+                        <DockPanel Grid.Row="4" Margin="0,5,0,0">
+                            <TextBlock Text="0 Hz" Style="{StaticResource Hint}"/>
+                            <TextBlock x:Name="UlNyquist" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
+                        </DockPanel>
+                    </Grid>
+                </Border>
+                <DockPanel Grid.Row="1" Grid.ColumnSpan="3" Margin="2,8,2,0">
+                    <CheckBox x:Name="Freeze" Content="冻结图像" DockPanel.Dock="Right" ToolTip="只暂停图像刷新，收发继续"/>
+                    <TextBlock Text="瀑布图  −90 dB" Style="{StaticResource Hint}"/>
+                    <Border CornerRadius="3" Width="113" Height="9" VerticalAlignment="Center" Margin="8,0">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                <GradientStop Color="Black" Offset="0"/><GradientStop Color="#0000B4" Offset=".2"/>
+                                <GradientStop Color="#00B4C8" Offset=".4"/><GradientStop Color="#00C83C" Offset=".6"/>
+                                <GradientStop Color="#E6DC00" Offset=".8"/><GradientStop Color="#F02800" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+                    <TextBlock Text="−30 dB" Style="{StaticResource Hint}"/>
+                </DockPanel>
+            </Grid>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

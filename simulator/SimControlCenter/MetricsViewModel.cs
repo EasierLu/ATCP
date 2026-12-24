@@ -2,100 +2,82 @@ using SimCommon;
 
 namespace SimControlCenter;
 
-/// <summary>
-/// 实时指标视图模型：持有三个引擎的快照，暴露格式化只读属性供 GUI 绑定。
-/// 每个刷新周期整体更新（RaiseAll），避免大量单属性通知样板。
-/// </summary>
+/// <summary>PC 的接收数据对应上行，MCU 的接收数据对应下行。</summary>
 public sealed class MetricsViewModel : ObservableObject
 {
-    private RoleSnapshot _up;
-    private RoleSnapshot _low;
     private MiddlewareSnapshot _mid;
+    public EndpointMetrics Upper { get; } = new(true);
+    public EndpointMetrics Lower { get; } = new(false);
+    public bool UpperConnected => Upper.Connected;
+    public bool LowerConnected => Lower.Connected;
+    public string DownloadRate => Lower.Rate;
+    public string UploadRate => Upper.Rate;
+    public string SessionText => UpperConnected && LowerConnected && Upper.SessionId == Lower.SessionId
+        ? $"v{Upper.Version}  /  {Upper.SessionId:X8}" : "";
 
-    public void Update(RoleSnapshot up, RoleSnapshot low, MiddlewareSnapshot mid)
+    public void Update(RoleSnapshot upper, RoleSnapshot lower, MiddlewareSnapshot channel)
     {
-        _up = up; _low = low; _mid = mid;
+        Upper.Update(upper);
+        Lower.Update(lower);
+        _mid = channel;
         RaiseAll();
     }
 
-    private static string FmtDb(double db) =>
-        double.IsPositiveInfinity(db) ? "∞ (无噪声)" :
-        double.IsNegativeInfinity(db) ? "—" : $"{db:F1} dB";
+    private static string Snr(double db, long bytes) => bytes == 0 ? "—" :
+        double.IsFinite(db) ? $"{db:F1} dB" : "无噪声";
+    public string DownlinkInfo => $"施加 SNR {Snr(_mid.DlAppliedSnrDb, _mid.DownlinkBytes)}  ·  采样流量 {_mid.DownlinkBps / 1000:F1} kbps";
+    public string UplinkInfo => $"施加 SNR {Snr(_mid.UlAppliedSnrDb, _mid.UplinkBytes)}  ·  采样流量 {_mid.UplinkBps / 1000:F1} kbps";
+    public string AdcClipText => $"削波采样  ·  下行 {_mid.DlClippedSamples} / 上行 {_mid.UlClippedSamples}";
+    public string AgcText => $"AGC 增益  ·  下行 {_mid.DlAgcGain:F2} / 上行 {_mid.UlAgcGain:F2}";
+    public string ChannelStats => $"FIFO 丢样  {_mid.DlDroppedSamples + _mid.UlDroppedSamples}    ·    写入背压  {_mid.BackpressureWrites} 次    ·    最大调度间隔  {_mid.MaxTickGapMs} ms";
+}
 
-    private static double Dbfs(double rms) => 20.0 * Math.Log10(rms + 1e-9);
-    private static double DbfsToPercent(double db) => Math.Clamp((db + 60.0) / 60.0 * 100.0, 0, 100);
-
-    private static string Modulation(RoleSnapshot s)
+public sealed class EndpointMetrics(bool upper) : ObservableObject
+{
+    private RoleSnapshot _snapshot;
+    private AtcpStats Stats => _snapshot.Stats;
+    private AtcpDiagnostics Diag => _snapshot.Diagnostics;
+    private PrbsSnapshot Prbs => _snapshot.Prbs;
+    public bool Present => _snapshot.Role != 0;
+    public string Title => upper ? "PC  ·  上位机" : "MCU  ·  下位机";
+    public bool IsUpper => upper;
+    public string Direction => upper ? "上行接收" : "下行接收";
+    public bool Connected => _snapshot.State == AtcpState.Connected;
+    public uint SessionId => Diag.SessionId;
+    public int Version => Diag.ProtocolVersion;
+    public string State => _snapshot.State switch
     {
-        var d = s.Diagnostics;
-        int profile = s.Stats.QamOrderCurrent;
-        string order = profile == 0 ? "—" : $"{profile}-QAM";
-        if (d.LastDataOrder > 0 && d.LastDataOrder != profile)
-            order = $"档位 {profile} · 实发 {d.LastDataOrder}-QAM";
-        if (d.ProtocolVersion == 0)
-            return d.LastError == 0 ? order : $"{(AtcpStatus)d.LastError}" +
-                (d.PeerProtocolVersion > 0 ? $" · 对端 v{d.PeerProtocolVersion}" : "");
-        return $"{order} · v{d.ProtocolVersion} · 聚合 ≤{d.MaxCodewords} · 可发 {d.TxCredit}";
+        AtcpState.Connected => "已连接",
+        AtcpState.Connecting => "握手中",
+        AtcpState.Reconnecting => "重连中",
+        AtcpState.Disconnected => "已断开",
+        _ => "未连接"
+    };
+    public string Rate => Connected ? $"{_snapshot.GoodputBps / 1000:F2} kbps" : "— kbps";
+    public string Rtt => Connected && Stats.RttMsAvg > 0 ? $"{Stats.RttMsAvg:F0} ms" : "—";
+    public string Snr => Connected ? $"{Stats.SnrDb:F1} dB" : "—";
+    public string SnrAverage => Connected ? $"平滑 SNR {Stats.SnrEma:F1} dB" : "等待链路数据";
+    public int Quality => Connected ? _snapshot.LinkQuality : 0;
+    public string QualityText => Connected ? $"链路质量   {Quality} / 100" : "链路质量   —";
+    public double SignalPercent => _snapshot.RxRms > 0
+        ? Math.Clamp((20 * Math.Log10(_snapshot.RxRms) + 60) / 60 * 100, 0, 100) : 0;
+    public string Signal => _snapshot.RxRms > 0 ? $"接收电平   {20 * Math.Log10(_snapshot.RxRms):F1} dBFS" : "接收电平   —";
+    public string Throughput => Connected ? $"{Stats.ThroughputBps / 1000:F2} kbps" : "—";
+    public string Data => Present ? $"{TransferViewModel.FormatBytes(_snapshot.ReceivedBytes)}  ·  发 {_snapshot.AppSent} / 收 {_snapshot.AppReceived} 条" : "—";
+    public string Frames => Present ? $"发 {Stats.FramesSent} / 收 {Stats.FramesReceived}  ·  重传 {Stats.RetransmitCount}  ·  丢 ACK {Stats.AckMissCount}" : "—";
+    public string Modulation => !Connected ? "—" : $"{Stats.QamOrderCurrent}-QAM  ·  实发 " +
+        (Diag.LastDataOrder > 0 ? $"{Diag.LastDataOrder} 阶" : "—") + $"  ·  聚合 ≤ {Diag.MaxCodewords}  ·  可发 {Diag.TxCredit}";
+    public string Decode => Present ? $"同步 {Diag.SyncFailures}  ·  数据 {Diag.DataFailures}  ·  控制 {Diag.ControlFailures}  ·  握手 {Diag.HandshakeFailures}" : "—";
+    public string Timing => Present ? $"时钟 {Diag.ClockOffsetPpm:F1} ppm  ·  重连 {Stats.ReconnectCount} 次" : "—";
+    public string Diagnostics => !Present ? "—" : Diag.LastError != 0 ? $"{(AtcpStatus)Diag.LastError}" :
+        $"实例 {TransferViewModel.FormatBytes((long)Diag.InstanceBytes)}  ·  捎带 ACK {Diag.PiggybackAcks}  ·  换档 {Diag.RateChanges}";
+    public string PrbsStats => Prbs.FramesSent + Prbs.FramesReceived == 0 ? "暂无测试流量" :
+        $"发 {Prbs.FramesSent} / 收 {Prbs.FramesReceived}  ·  缺口 {Prbs.SeqGaps}  ·  重复或迟到 {Prbs.RepeatedOrLate}";
+    public string Ber => Prbs.BitsChecked > 0 ? $"{Prbs.DeliveredBer:E2}  ·  {Prbs.BitErrors} / {Prbs.BitsChecked} bit" : "暂无校验数据";
+
+    internal void Update(RoleSnapshot snapshot)
+    {
+        _snapshot = snapshot;
+        RaiseAll();
     }
-
-    private static string DecodeStats(AtcpDiagnostics d)
-        => $"失败  同步 {d.SyncFailures} / 数据 {d.DataFailures} / 控制 {d.ControlFailures} · 时钟 {d.ClockOffsetPpm:F1} ppm";
-    public string UpperDecodeText => DecodeStats(_up.Diagnostics);
-    public string LowerDecodeText => DecodeStats(_low.Diagnostics);
-
-    /* ===================== 上位机 ===================== */
-    public string UpperState => _up.State.ToString();
-    public bool UpperConnected => _up.State == AtcpState.Connected;
-    public int UpperLinkQuality => _up.LinkQuality;
-    public string UpperSnrText => $"{_up.Stats.SnrDb:F1} dB (EMA {_up.Stats.SnrEma:F1})";
-    public string UpperGoodputText => $"{_up.GoodputBps / 1000.0:F2} kbps";
-    public string UpperThroughputText => $"{_up.Stats.ThroughputBps / 1000.0:F2} kbps";
-    public string UpperRttText => $"{_up.Stats.RttMsAvg:F0} ms";
-    public string UpperFramesText => $"发 {_up.Stats.FramesSent} / 收 {_up.Stats.FramesReceived}";
-    public string UpperRetransText => $"{_up.Stats.RetransmitCount} (丢ACK {_up.Stats.AckMissCount})";
-    public string UpperQamText => Modulation(_up);
-    public string UpperAppText => $"发 {_up.AppSent} / 收 {_up.AppReceived}";
-    public double UpperSignalPercent => DbfsToPercent(Dbfs(_up.RxRms));
-    public string UpperSignalText => $"{Dbfs(_up.RxRms):F1} dBFS (RMS {_up.RxRms:F3})";
-    public string UpperBerText => _up.PrbsMode && _up.Prbs.BitsChecked > 0
-        ? $"{_up.Prbs.DeliveredBer:E2} (PRBS 接收 L→U)"
-        : "暂无校验数据";
-    public string UpperPrbsText => _up.PrbsMode
-        ? $"发送 {_up.Prbs.FramesSent} / 收帧 {_up.Prbs.FramesReceived} 缺口 {_up.Prbs.SeqGaps} 重复或迟到 {_up.Prbs.RepeatedOrLate} 误比特 {_up.Prbs.BitErrors}/{_up.Prbs.BitsChecked}"
-        : "";
-
-    /* ===================== 下位机 ===================== */
-    public string LowerState => _low.State.ToString();
-    public bool LowerConnected => _low.State == AtcpState.Connected;
-    public int LowerLinkQuality => _low.LinkQuality;
-    public string LowerSnrText => $"{_low.Stats.SnrDb:F1} dB (EMA {_low.Stats.SnrEma:F1})";
-    public string LowerGoodputText => $"{_low.GoodputBps / 1000.0:F2} kbps";
-    public string LowerThroughputText => $"{_low.Stats.ThroughputBps / 1000.0:F2} kbps";
-    public string LowerRttText => $"{_low.Stats.RttMsAvg:F0} ms";
-    public string LowerFramesText => $"发 {_low.Stats.FramesSent} / 收 {_low.Stats.FramesReceived}";
-    public string LowerRetransText => $"{_low.Stats.RetransmitCount} (丢ACK {_low.Stats.AckMissCount})";
-    public string LowerQamText => Modulation(_low);
-    public string LowerAppText => $"发 {_low.AppSent} / 收 {_low.AppReceived}";
-    public double LowerSignalPercent => DbfsToPercent(Dbfs(_low.RxRms));
-    public string LowerSignalText => $"{Dbfs(_low.RxRms):F1} dBFS (RMS {_low.RxRms:F3})";
-    public string LowerBerText => _low.PrbsMode && _low.Prbs.BitsChecked > 0
-        ? $"{_low.Prbs.DeliveredBer:E2} (PRBS 接收 U→L)"
-        : "暂无校验数据";
-    public string LowerPrbsText => _low.PrbsMode
-        ? $"发送 {_low.Prbs.FramesSent} / 收帧 {_low.Prbs.FramesReceived} 缺口 {_low.Prbs.SeqGaps} 重复或迟到 {_low.Prbs.RepeatedOrLate} 误比特 {_low.Prbs.BitErrors}/{_low.Prbs.BitsChecked}"
-        : "";
-
-    /* ===================== 中间件 / 信道 ===================== */
-    public string MidDlThroughputText => $"{_mid.DownlinkBps / 1000.0:F1} kbps";
-    public string MidUlThroughputText => $"{_mid.UplinkBps / 1000.0:F1} kbps";
-    public string MidDlSnrText => FmtDb(_mid.DlAppliedSnrDb);
-    public string MidUlSnrText => FmtDb(_mid.UlAppliedSnrDb);
-    public string MidDlPowerText => $"信号 {_mid.DlSignalDb:F1} dB / 噪声 {NoiseDb(_mid.DlNoiseDb)}";
-    public string MidUlPowerText => $"信号 {_mid.UlSignalDb:F1} dB / 噪声 {NoiseDb(_mid.UlNoiseDb)}";
-    public string AdcClipText => $"削波采样数  下行 {_mid.DlClippedSamples} / 上行 {_mid.UlClippedSamples}";
-    public string MidAgcText => $"下行 {_mid.DlAgcGain:F2} / 上行 {_mid.UlAgcGain:F2}";
-    public string MidBytesText => $"下行 {_mid.DownlinkBytes / 1024} KB / 上行 {_mid.UplinkBytes / 1024} KB · FIFO 丢失 {_mid.DlDroppedSamples + _mid.UlDroppedSamples} 采样 · 最大间隔 {_mid.MaxTickGapMs} ms";
-
-    private static string NoiseDb(double db) =>
-        double.IsNegativeInfinity(db) ? "—" : $"{db:F1} dB";
 }
