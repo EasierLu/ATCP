@@ -103,12 +103,34 @@ $app = "simulator/SimControlCenter/bin/Release/net9.0-windows/SimControlCenter.d
 dotnet $app                    # GUI
 dotnet $app --channeltest      # Model, drift, PRBS and parser checks
 dotnet $app --filetest         # Queueing, integrity and interrupted transfers
-dotnet $app --uitest           # Headless WPF layout and commands
+dotnet $app --livetest         # Mixed traffic, pause, cancellation and failure isolation
+dotnet $app --uitest           # WPF windows, transfers and sweeps. Add --capture for previews
+dotnet $app --selftest         # PRBS over a range of noise levels
+dotnet $app --diagtest         # Sustained bidirectional traffic, multipath files and reconnection
 ```
 
 The batch script incrementally builds the selected DLL when CMake is available. To use a different native build, pass `-p:AtcpNativePath=C:\absolute\path\atcp.dll` to `dotnet build`. The simulator checks the selected path during the build.
 
-Use continuous sampling for rate comparisons. Fast loopback uses elapsed computer time. For 2048-byte submissions choose 2040 PRBS payload bytes plus the eight-byte header. File mode queues up to eight waiting files per direction. It verifies SHA-256 before publishing files to `received/` beside the application. An interrupted file must be submitted again.
+### Transfer and monitor at the same time
+
+1. Drop files onto **PC → MCU** or **MCU → PC** in the transfer workspace (收发工作台), or select multiple files. Sending starts the simulator if needed. You can add files while it runs. Select a direction and press Enter in the text box to request an echo.
+2. Click **↗** beside 链路监控 or 信道与频谱 to open the link monitor and spectrum in separate windows. Each supports pinning and freezing its own plots. Both continue to refresh when the main window is minimized and close when it exits. Select 信道参数 in the spectrum window to edit the shared channel.
+3. Switch background traffic live between manual, periodic echo, downlink PRBS and bidirectional stress. Manual messages and files take priority. Each direction allows eight waiting files. The light bar tracks submission and the dark bar tracks reception. Completion requires a matching SHA-256 digest and a successful save.
+
+Files go to `received/` beside the application by default. Choose another folder when no transfers are pending. Duplicate names get separate copies. Clearing history leaves saved files intact. After a reconnect, waiting files stay queued and an interrupted file can be retried from the beginning. Stopping cancels the queue.
+
+| Main window shortcut | Action |
+| --- | --- |
+| `Ctrl+O` / `Ctrl+Shift+O` | Choose downlink / uplink files |
+| `Ctrl+2` / `Ctrl+3` | Open or focus the link monitor / spectrum window |
+| `F5` / `Shift+F5` | Start / stop |
+| `Ctrl+L` | Toggle the searchable log |
+
+### Compare performance
+
+Select continuous sampling (使用连续采样) in connection settings (连接设置) to compare rates on the virtual sample clock. Fast loopback uses elapsed computer time. Edit sample rate or modulation while running and apply with a reconnect. Channel impairments and ADC settings take effect live.
+
+Start a sweep directly from 性能测试. The simulator suspends manual submissions and channel editing, disables white noise during warm-up, then measures downlink PRBS. Bidirectional stress stays bidirectional if already selected. For 2048-byte submissions choose 2040 PRBS payload bytes plus the eight-byte header. Completion or cancellation restores the original traffic and channel settings and retains complete points for CSV export.
 
 ## License
 

@@ -173,26 +173,31 @@ C99，4 空格缩进，函数和类型以 `atcp_` 开头，宏和常量以 `ATCP
 - [LoopbackSimulator](../simulator/SimCommon/LoopbackSimulator.cs) 在一条仿真线程依次创建、驱动、销毁两个端点。上位机双声道差分输出，下位机单声道输出。GUI 读取快照。仿真器将心跳间隔和超时分别限制到最多 1 秒和 4 秒，退避从 500 ms 开始。
 - [InMemoryChannel](../simulator/SimCommon/InMemoryChannel.cs) 每方向有独立 FIFO 和信道模型。快速模式采用电脑运行时间，连续模式按虚拟时钟给每端分配采样预算，空闲补零。下位机可设 ±200 ppm 内的固定偏差。时钟重采样后可加入 ADC 量化并统计削波。
 - [ChannelModel](../simulator/SimCommon/ChannelModel.cs) 管理过采样、AGC、增益、软饱和、偏置、衰落、多径、抖动与噪声。C# 的噪声功率跟踪和 C 夹具的逐块加噪方法不同。
-- [RoleEngine](../simulator/SimCommon/RoleEngine.cs) 处理文件、回显和 PRBS。收到忙时保留相同数据，成功提交后才推进计数。离开已连接状态或 `session_id` 改变时清理未完成的业务。
-- [文件封装](../simulator/SimCommon/FileTransfer.cs) 为 `AFT1`、4 字节内容长度、2 字节文件名字节数、32 字节 SHA-256、UTF-8 文件名和正文。长度均为大端。文件名至多 1024 字节，单文件上限 `2³²−1` 字节。路径模式分段计算摘要和读写数据，单次提交不超过 2048 字节。每方向最多 8 个等待项，排队的内存快照合计最多 16 MiB。接收先写临时文件，核验后再发布，重名时另选名称。
-- [主视图模型](../simulator/SimControlCenter/MainViewModel.cs) 按整段驻留时间计算下行吞吐，发送方向提供重传和档位，接收方向提供交付量和 PRBS 误码。CSV 携带时基、采样率、子载波、偏差和 ADC 设置。
+- [RoleEngine](../simulator/SimCommon/RoleEngine.cs) 每轮先收后发，优先处理回显和手动文本，其次是文件分块，空闲时产生后台流量。返回忙时保留同一记录，成功提交后才推进计数。`SetTraffic` 在下一对 tick 前同时切换两端的后台流量与 PRBS 长度，已提交记录仍可正常接收。
+- [SimFrame](../simulator/SimCommon/SimFrame.cs) 从有序字节流重组记录，处理拆分和合并。沿用 PRBS 的 8 字节头，依次为两个 ASCII 字节、4 字节小端 ID 和 2 字节小端净荷长度。`PR` 为 PRBS，`TX` / `TE` 为 UTF-8 文本及回显（各至多 1024 字节），`FD` 为文件分块，`FC` 以空净荷取消同 ID 文件。仿真两端须使用匹配的记录封装。原生 C API 和线路协议 v1 保持不变。
+- [文件封装](../simulator/SimCommon/FileTransfer.cs) 为 `AFT1`、4 字节内容长度、2 字节文件名字节数、32 字节 SHA-256、UTF-8 文件名和正文。内层长度均为大端。文件名至多 1024 字节，单文件上限 `2³²−1` 字节。磁盘文件分段计算摘要和读写，单次提交至多 2040 字节文件流加 8 字节记录头。接收先写临时文件，校验通过后再改名，已有同名文件保留。
+- [SimulatorOutbox](../simulator/SimCommon/SimulatorOutbox.cs) 每方向限制 8 个等待文件、16 MiB 排队内存快照和 16 条待发文本。`TransferTicket` 跟踪摘要、本地提交、对端接收和保存路径。文件内容走 ATCP，两端在仿真线程内按 ID 反馈进度和落盘结果。已部分提交的文件等待对端处理取消记录后才结束。会话变化中断在途文件并保留待发项，停止仿真取消队列。
+- [主窗口](../simulator/SimControlCenter/MainWindow.xaml.cs) 和[独立监控窗口](../simulator/SimControlCenter/InspectorWindow.xaml.cs) 共用一个 [MainViewModel](../simulator/SimControlCenter/MainViewModel.cs) 和一个 250 ms 刷新定时器。可见的频谱视图共用每方向一次 1024 点 FFT，各自保存冻结帧。最小化主窗口不影响独立窗口。任何窗口都不直接驱动原生实例。
+- [SNR 扫描](../simulator/SimControlCenter/MainViewModel.Sweep.cs) 自动预热 PRBS，按整段驻留时间计算下行吞吐，发送方向提供重传和档位，接收方向提供交付量和 PRBS 误码。净荷吞吐按窗口内收到的正文字节计算，交付 BER 按完成校验的帧计算，无可校验位时显示横线。CSV 携带时基、采样率、子载波、偏差和 ADC 设置。首个测点完成后才替换旧结果，退出时恢复原流量和信道参数。
 
 Windows 使用 .NET 9 SDK。先构建对应配置的 DLL，然后从仓库根目录执行以下命令。
 
 ```powershell
 dotnet build simulator/ATCP.Simulator.sln -c Release
 $app = "simulator/SimControlCenter/bin/Release/net9.0-windows/SimControlCenter.dll"
-foreach ($test in "--channeltest", "--uitest", "--selftest", "--diagtest", "--filetest") {
+foreach ($test in "--channeltest", "--livetest", "--filetest", "--uitest", "--selftest", "--diagtest") {
     dotnet $app $test
     if ($LASTEXITCODE -ne 0) { throw $test }
 }
 ```
 
-可用 `simulator\build.bat` 增量构建。其他 DLL 目录可用 `-p:AtcpNativePath=绝对路径`。仿真测试在应用目录生成日志。无头 UI 用例覆盖布局、命令、开始、取消和停止。人工交互与真实音频设备需单独验证。
+可用 `simulator\build.bat` 增量构建。其他 DLL 目录可用 `-p:AtcpNativePath=绝对路径`。默认输出被运行中的 GUI 占用时，可给 `dotnet build` 加 `--artifacts-path out/sim-check`，然后使用 `out/sim-check/bin/SimControlCenter/release/SimControlCenter.dll`。
+
+仿真测试在应用目录生成日志。[混合业务回归](../simulator/SimControlCenter/SelfTest.Live.cs)覆盖运行时切换、暂停、取消和失败隔离。[WPF 回归](../simulator/SimControlCenter/SelfTest.Ui.cs)覆盖多窗口生命周期、窄窗布局、拖放数据、传输、重连、扫描取消及 CSV。`dotnet $app --uitest --capture` 额外将实际界面渲染到程序旁的 `ui-preview/`。系统文件对话框、物理屏幕摆放和真实音频设备需单独验证。
 
 ## 12. 已知限制
 
 - 只有一种线路协议，物理参数须预先匹配。解不出握手的设备可能只表现为超时。
 - `ATCP_MAX_SEND_BYTES` 为 8192，接收提供字节流。慢读可以通过流控暂停，长时间停止 tick 会导致对端超时。
-- 线路层不提供保密、身份认证、跨会话恰好一次交付或文件续传。发送进度表示本地提交。未开始的文件保持排队，中断的当前文件需要重新提交。
+- 线路层不提供保密、身份认证、跨会话恰好一次交付或文件续传。仿真器分别显示本地提交和对端接收。未开始的文件在重连时保持排队，中断的当前文件需要重新提交。
 - 时钟偏差、噪声、采样位深与吞吐结果来自软件。高阶 QAM 对实际模拟带宽、串扰、失真与处理余量的要求需要真机确认。

@@ -31,7 +31,8 @@ simulator emulates the audio channel with in-memory FIFOs for hardware-free test
 | `lib/src/coding/` | Reed-Solomon FEC, CRC32, GF(256) | DEVELOPER_GUIDE §5.4 |
 | `lib/src/link/` | Framing, handshake, ARQ, ACK, heartbeat | DEVELOPER_GUIDE §5.5 |
 | `lib/tests/` | Unit + end-to-end loopback tests (CTest) | DEVELOPER_GUIDE §7 |
-| `simulator/` | C# simulator + WPF control center | DEVELOPER_GUIDE §11 |
+| `simulator/SimCommon/` | C# loopback, channel, application records and transfer queues | DEVELOPER_GUIDE §11 |
+| `simulator/SimControlCenter/` | WPF workspace, independent monitors, sweeps and self-tests | README "Simulator" · DEVELOPER_GUIDE §11 |
 
 ## Key Commands
 
