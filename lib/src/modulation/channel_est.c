@@ -103,24 +103,20 @@ atcp_status_t atcp_channel_update(atcp_complex_t *H, const atcp_complex_t *rx_pi
     return ATCP_OK;
 }
 
-atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size)
+atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size,
+                                  atcp_complex_t *scratch)
 {
-    if (!H || n_subs <= 0)
+    if (!H || !scratch || scratch == H || n_subs <= 0 || n_subs > 256)
         return ATCP_ERR_INVALID_PARAM;
     if (window_size <= 1)
         return ATCP_OK; /* 无需平滑 */
 
     /* 确保窗口为奇数 */
     if (window_size % 2 == 0) window_size++;
-    if (window_size > n_subs) window_size = n_subs | 1; /* 不超过子载波数 */
+    if (window_size > n_subs) window_size = (n_subs - 1) | 1; /* 不超过子载波数 */
     if (window_size <= 1) return ATCP_OK;
 
     int half = window_size / 2;
-    float inv_w = 1.0f / (float)window_size;
-
-    /* 使用临时缓冲区避免原地覆盖 */
-    atcp_complex_t tmp[256];
-    if (n_subs > 256) return ATCP_ERR_INVALID_PARAM;
 
     for (int k = 0; k < n_subs; k++) {
         float sum_re = 0.0f, sum_im = 0.0f;
@@ -133,12 +129,11 @@ atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size
                 count++;
             }
         }
-        tmp[k].re = sum_re / (float)count;
-        tmp[k].im = sum_im / (float)count;
+        scratch[k].re = sum_re / (float)count;
+        scratch[k].im = sum_im / (float)count;
     }
 
-    memcpy(H, tmp, sizeof(atcp_complex_t) * (size_t)n_subs);
-    (void)inv_w;
+    memcpy(H, scratch, sizeof(*H) * (size_t)n_subs);
     return ATCP_OK;
 }
 
@@ -173,10 +168,30 @@ float atcp_channel_estimate_snr(const atcp_complex_t *rx_train, const atcp_compl
         noise_power += err_re * err_re + err_im * err_im;
     }
 
-    if (noise_power < 1e-15f) {
+    if (signal_power <= 0.0f) return -100.0f;
+    if (noise_power <= signal_power * 1e-6f) {
         return 60.0f; /* 几乎无噪声，返回最大 SNR */
     }
 
     float snr_linear = signal_power / noise_power;
     return 10.0f * log10f(snr_linear);
+}
+
+float atcp_channel_combine(atcp_complex_t *h, const atcp_complex_t *other, int subs)
+{
+    if (!h || !other || subs < 1) return -100.0f;
+    double energy = 0, noise = 0;
+    for (int k = 0; k < subs; k++) {
+        double dr = h[k].re - other[k].re;
+        double di = h[k].im - other[k].im;
+        noise += 0.5 * (dr * dr + di * di);
+        h[k].re = 0.5f * (h[k].re + other[k].re);
+        h[k].im = 0.5f * (h[k].im + other[k].im);
+        energy += (double)h[k].re * h[k].re + (double)h[k].im * h[k].im;
+    }
+    /* 两个独立等方差观测的均值所含噪声功率减半。 */
+    energy -= noise * 0.5;
+    if (!(energy > 1e-14)) return -100.0f;
+    if (noise <= energy * 1e-6) return 60.0f;
+    return (float)(10.0 * log10(energy / noise));
 }

@@ -1,398 +1,188 @@
 # ATCP 用户指南
 
-## 1. 简介
+[返回项目](../README_CN.md) · [线路协议和实测](../docs/PROTOCOL.md) · [内部实现](DEVELOPER_GUIDE.md)
 
-ATCP 是一个纯 C 语言实现的音频信道数据通信协议栈库。它通过标准 3.5mm 音频接口（Speaker Out / Mic In）在 PC 与 MCU 之间建立双向数据通道，实现绕过网络层的隐蔽通信。
+## 1. 接入前提
 
-**核心特性：**
+ATCP 把两个方向的音频采样转换成有序字节流。PC 一般负责主动连接，MCU 负责等待连接。每端需要一个独立的播放方向、一个采集方向和单调毫秒时钟。真实音频设备的打开、采样格式转换、缓存和关闭由平台代码负责。库不会切换硬件采样率。
 
-- 零外部依赖，纯 C99，可嵌入任意平台
-- 支持编译为静态库或动态库（DLL/SO）
-- 下行差分双声道 OFDM + 自适应 QAM（QPSK ~ 256-QAM）
-- 上行单声道固定 QPSK
-- Reed-Solomon 前向纠错 + 滑动窗口 ARQ 双重可靠性保障
-- 非阻塞事件驱动 API，适配裸机/RTOS/桌面环境
+协议号为 `1`。双方必须预先匹配采样率、FFT、循环前缀、子载波、训练个数和种子、RS 校验字节数。握手验证这些参数，并交换起始档位、最高档位、聚合数量、导频间距、功能位和连接 ID。
 
-## 2. 构建
+## 2. 构建和安装
 
-### 2.1 环境要求
+需要 C99 编译器和 CMake。项目最低声明 3.10，示例命令使用较新的 CMake。以下从仓库根目录执行。
 
-- CMake >= 3.10
-- C99 兼容编译器（MSVC / GCC / Clang）
-
-### 2.2 编译步骤
-
-**静态库（推荐嵌入式场景）：**
-
-```bash
-cmake -B build -DBUILD_SHARED_LIBS=OFF
-cmake --build build  --config Release
+```sh
+cmake -S . -B build -DBUILD_SHARED_LIBS=ON -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --no-tests=error --output-on-failure
+cmake --install build --config Release --prefix out/package
 ```
 
-**动态库（DLL/SO）：**
-
-```bash
-cmake -B build -DBUILD_SHARED_LIBS=ON
-cmake --build build  --config Release
-```
-
-静态库模式下，建议在你的项目中定义 `ATCP_STATIC` 宏以消除导出符号装饰。
-
-### 2.3 集成到你的项目
-
-**CMake `add_subdirectory` 方式：**
+静态构建使用另一个目录，改为 `-DBUILD_SHARED_LIBS=OFF`。只发布库时可指定 `-DBUILD_TESTS=OFF`。把消费项目的 `CMAKE_PREFIX_PATH` 指向安装目录，然后链接安装包。
 
 ```cmake
-add_subdirectory(path/to/ATCP/lib)
-target_link_libraries(your_app PRIVATE atcp)
+find_package(ATCP CONFIG REQUIRED)
+target_link_libraries(my_device PRIVATE ATCP::atcp)
 ```
 
-**手动链接：**
+也可以 `add_subdirectory` 引入仓库根目录并链接同一目标。静态目标自动传递 `ATCP_STATIC`。手动链接静态库时定义该宏，Unix 平台按工具链要求链接数学库。库与应用的目标架构必须一致。Visual Studio 生成器下，若原生库使用 `-A Win32`，消费工程也要在新构建目录用 `-A Win32` 配置。64 位版本双方使用 `-A x64`。DLL 还需能被加载器找到。
 
-- 头文件目录：`lib/include`
-- 库文件：`atcp.lib` / `libatcp.a` / `atcp.dll`
+发布头为 `atcp/atcp.h`、`atcp/config.h`、`atcp/platform.h`、`atcp/types.h`。应用只需包含首个文件。源码树的其他聚合头依赖内部目录，适用于静态调试。
 
 ## 3. 快速上手
 
-### 3.1 最小使用示例
+在一个线程上创建、驱动、查询并销毁实例。回调同步执行，不能重入协议栈。共享 FFT 表和工作区要求每份原生模块的调用串行执行。一个加载的库建议只服务一个端点。
+
+### 3.1 创建和连接
 
 ```c
 #include <atcp/atcp.h>
 
-/* ---- 1. 实现平台回调 ---- */
-
-int my_audio_write(const float *samples, int n_samples, int n_channels, void *ud) {
-    /* 将采样写入声卡输出 / DAC */
-    return n_samples; /* 返回实际写入数 */
+atcp_instance_t *open_endpoint(const atcp_platform_t *io, int host, uint32_t boot_seed)
+{
+    atcp_config_t cfg = atcp_config_default();
+    cfg.tx_channels = host ? 2 : 1;
+    cfg.session_seed = boot_seed;
+    atcp_instance_t *p = atcp_create(&cfg, io);
+    if (!p) return NULL;
+    atcp_status_t rc = host ? atcp_connect(p) : atcp_accept(p);
+    if (rc != ATCP_OK) {
+        atcp_destroy(p);
+        return NULL;
+    }
+    return p;
 }
+```
 
-int my_audio_read(float *samples, int n_samples, int n_channels, void *ud) {
-    /* 从麦克风输入 / ADC 读取采样 */
-    return n_samples; /* 返回实际读取数 */
-}
+先用 `atcp_platform_t io = {0};` 初始化整张表，再设置音频写、音频读、时钟和 `user_data`。`atcp_create` 复制配置和回调表，`user_data` 指向的对象要一直有效。传入 `NULL` 配置会使用全套默认值，包括双声道输出。创建失败返回 `NULL`。可设置 `log` 回调接收状态码和只读 UTF-8 消息，记录创建错误、握手拒绝、连接成功、重连和 I/O 故障。
 
-uint32_t my_get_time_ms(void *ud) {
-    /* 返回当前毫秒级时间戳 */
-    return get_system_time_ms();
-}
+默认用系统堆分配一次，销毁时释放。使用内存池时同时设置 `allocate` 和 `deallocate`，通过 `user_data` 传入池的上下文。返回的地址须满足 `malloc` 的对齐要求，无需预先清零。分配失败时返回 `NULL`，库不会改用另一分配器。重置、重连和收发均不再次申请内存。构建 MCU 静态库时可加 `-DATCP_NO_HEAP=ON` 去除系统堆引用，此时内存回调必填。
 
-/* ---- 2. 创建实例并通信 ---- */
+### 3.2 每个调度周期
 
-int main(void) {
-    /* 配置平台回调 */
-    atcp_platform_t platform = {0};
-    platform.audio_write = my_audio_write;
-    platform.audio_read  = my_audio_read;
-    platform.get_time_ms = my_get_time_ms;
-    platform.user_data   = NULL;
+下面的例子只演示一条会话内的数据泵。调用方维护 `session`，初始为 0。收到 `ATCP_ERR_DISCONNECTED` 后清空应用解析器，依据业务回执决定是否重发，并将 `session` 置零。不要把上一次发送偏移接入新连接。`consume` 需在返回前处理或复制数据。
 
-    /* 创建实例（NULL 使用默认配置） */
-    atcp_instance_t *inst = atcp_create(NULL, &platform);
+```c
+atcp_status_t drive_endpoint(atcp_instance_t *p, uint32_t *session,
+                             const uint8_t *src, size_t size, size_t *submitted,
+                             void (*consume)(const uint8_t *, size_t))
+{
+    atcp_status_t rc = atcp_tick(p);
+    atcp_diagnostics_t d;
+    if (rc != ATCP_OK) return rc;
+    rc = atcp_get_diagnostics(p, &d);
+    if (rc != ATCP_OK) return rc;
+    if (*session && d.session_id != *session) return ATCP_ERR_DISCONNECTED;
+    if (!d.session_id) return ATCP_ERR_NOT_CONNECTED;
+    *session = d.session_id;
 
-    /* 发起连接（主动端） */
-    atcp_connect(inst);
-
-    /* 主循环 */
-    while (1) {
-        atcp_tick(inst);  /* 驱动协议栈，建议 10-15ms 调用一次 */
-
-        if (atcp_get_state(inst) == ATCP_STATE_CONNECTED) {
-            /* 发送数据 */
-            const uint8_t msg[] = "Hello MCU!";
-            atcp_send(inst, msg, sizeof(msg));
-
-            /* 接收数据 */
-            uint8_t buf[256];
-            size_t received = 0;
-            if (atcp_recv(inst, buf, sizeof(buf), &received) == ATCP_OK) {
-                /* 处理收到的数据 */
-            }
-        }
+    if (*submitted < size) {
+        size_t n = size - *submitted;
+        if (n > ATCP_MAX_SEND_BYTES) n = ATCP_MAX_SEND_BYTES;
+        rc = atcp_send(p, src + *submitted, n);
+        if (rc == ATCP_OK) *submitted += n;
+        else if (rc != ATCP_ERR_BUSY) return rc;
     }
 
-    atcp_destroy(inst);
-    return 0;
+    for (;;) {
+        uint8_t buf[256];
+        size_t n = 0;
+        rc = atcp_recv(p, buf, sizeof(buf), &n);
+        if (rc == ATCP_ERR_BUFFER_EMPTY) return ATCP_OK;
+        if (rc != ATCP_OK) return rc;
+        consume(buf, n);
+    }
 }
 ```
 
-### 3.2 被动端（MCU 侧）
+- 一次 `tick` 可多次调用读写回调。读回调按采集时钟提供尚未取走的采样，写回调只接受设备可容纳的前缀。短读或短写后本轮停止该方向的回调。默认 44.1 kHz 可从每 10 ms 一次开始。即使未连接、发送忙、暂时无数据或自动重连中，也要继续驱动。`DISCONNECTED` 表示此次自动尝试已结束，可由应用决定何时重新发起。
+- 一次成功提交 1–8192 字节。忙时保持原缓冲和偏移，后续周期重试。接收端可以慢读，仍需让协议处理 ACK 和心跳。每次接收的长度取决于当前可交付的连续数据，不保证与发送调用一一对应。
+- `submitted == size` 表示所有数据已被本地接收。若需要确认对方已处理、写盘或可断开，应用应返回明确的完成回执。
+- 结束时 `atcp_destroy(p)`。可运行的最小平台回调见[公开接口测试](tests/test_public_api.c)，完整双端驱动见[链路夹具](tests/link_fixture.h)。
 
-被动端使用 `atcp_accept()` 替代 `atcp_connect()`：
+## 4. API 与会话
 
-```c
-atcp_instance_t *inst = atcp_create(NULL, &platform);
-atcp_accept(inst);  /* 监听握手请求 */
+| 接口 | 行为 |
+|---|---|
+| `atcp_check_abi` | 跨语言绑定在首次传递结构体之前，传入 `ATCP_ABI_VERSION` 和配置、回调表、统计、诊断四个结构体的字节数 |
+| `atcp_config_validate` | 无分配检查配置，返回 `ATCP_OK` 或 `ATCP_ERR_INVALID_PARAM`。空配置使用默认值 |
+| `atcp_memory_required` | 获取本配置单次申请的字节数，空配置使用默认值，无效配置返回 0 |
+| `atcp_create / atcp_destroy` | 创建时分配一块实例内存，销毁时归还。销毁允许空指针 |
+| `atcp_connect / atcp_accept` | 仅从 IDLE 或 DISCONNECTED 启动，非阻塞。双方各选一个角色 |
+| `atcp_tick` | 推进接收、状态、时钟补偿、反馈、重传和发射 |
+| `atcp_send / atcp_recv` | 复制本地发送块，读取有序字节流。接收时 `received` 必填，失败置零 |
+| `atcp_disconnect` | 本地立即清空窗口和缓存并进入 DISCONNECTED。对端通过超时发现 |
+| `atcp_reset` | 清空链路、统计和诊断，保留创建参数，返回 IDLE |
+| `atcp_get_state` | 当前状态。被动端被有效的新会话替换时，连续两次查询都可能返回 CONNECTED |
+| `atcp_get_stats / atcp_get_diagnostics` | 运行统计、协商结果、错误和资源计数。切换会话时同时检查 `session_id` |
+| `atcp_get_audio_buf_size` | 单次读或写回调的最大 float 元素数，包含全部声道。默认 1632。可按设备剩余容量短读写 |
+| `atcp_get_link_quality` | 0–100 的启发式评分，综合 SNR、重传和近期失败，仅用于监控 |
 
-while (1) {
-    atcp_tick(inst);
-    /* ... 与主动端相同的收发逻辑 ... */
-}
+```text
+IDLE → CONNECTING → CONNECTED
+             ↘          ↓
+              RECONNECTING → CONNECTING
+                     ↓
+               DISCONNECTED
 ```
 
-## 4. API 参考
-
-### 4.1 生命周期管理
-
-| 函数 | 说明 |
-|------|------|
-| `atcp_create(config, platform)` | 创建实例。`config` 传 NULL 使用默认值，`platform` 必须非 NULL |
-| `atcp_destroy(inst)` | 销毁实例，释放所有资源 |
-
-### 4.2 连接管理
-
-| 函数 | 说明 |
-|------|------|
-| `atcp_connect(inst)` | 发起连接（主动端），非阻塞 |
-| `atcp_accept(inst)` | 等待连接（被动端），非阻塞 |
-| `atcp_disconnect(inst)` | 断开连接，重置所有内部状态 |
-
-### 4.3 数据传输
-
-| 函数 | 说明 |
-|------|------|
-| `atcp_send(inst, data, len)` | 发送数据，非阻塞，数据入队后由 `atcp_tick()` 逐步发送 |
-| `atcp_recv(inst, buf, buf_len, &received)` | 从接收缓冲区读取已解码数据 |
-
-**注意事项：**
-- `atcp_send()` 单次最大发送 4096 字节
-- 上次 `atcp_send()` 未完成时再次调用会返回 `ATCP_ERR_BUSY`
-- `atcp_recv()` 无可读数据时返回 `ATCP_ERR_BUFFER_EMPTY`
-
-### 4.4 主循环
-
-| 函数 | 说明 |
-|------|------|
-| `atcp_tick(inst)` | 驱动协议栈的核心函数，处理音频 I/O、帧同步、解调、ACK/重传、心跳 |
-
-`atcp_tick()` 建议以 10~15ms 周期调用，与 OFDM 符号时长（~12.3ms @ 44.1kHz）匹配。
-
-### 4.5 状态查询
-
-| 函数 | 说明 |
-|------|------|
-| `atcp_get_state(inst)` | 获取当前连接状态 |
-| `atcp_get_stats(inst)` | 获取统计信息（BER、SNR、吞吐量、帧计数等） |
-| `atcp_get_audio_buf_size(inst)` | 获取音频缓冲区所需大小（float 个数），平台层需保证缓冲区不小于此值 |
-
-## 5. 配置参数
-
-通过 `atcp_config_t` 结构体自定义协议行为：
-
-```c
-atcp_config_t cfg = atcp_config_default();  /* 获取默认配置 */
-cfg.qam_order = 64;                     /* 改为 64-QAM */
-cfg.rs_nsym = 32;                       /* 减少 RS 冗余，提高速率 */
-atcp_instance_t *inst = atcp_create(&cfg, &platform);
-```
-
-### 5.1 参数说明
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `n_fft` | 512 | FFT 点数 |
-| `cp_len` | 32 | 循环前缀长度（采样数）|
-| `sub_low` | 2 | 最低可用子载波索引 |
-| `sub_high` | 200 | 最高可用子载波索引 |
-| `n_train` | 2 | 训练符号数 |
-| `train_seed` | 42 | 训练序列 PRNG 种子 |
-| `lead_in` | 1024 | 前导静音（采样数），约 23ms @ 44.1kHz |
-| `lead_out` | 1024 | 尾导静音（采样数）|
-| `amplitude` | 0.85 | 发射幅度上限 |
-| `rs_nsym` | 48 | RS 冗余符号数（纠错能力 = nsym/2 字节/块）|
-| `qam_order` | 16 | QAM 阶数（4/16/64/256）|
-| `sample_rate` | 44100 | 采样率（Hz）|
-| `window_size` | 4 | ARQ 滑动窗口大小 |
-| `pilot_interval` | 10 | 导频插入间隔 |
-| `ack_timeout_ms` | 500 | ACK 超时重传门限（ms）|
-| `max_ack_miss` | 3 | 连续 ACK 超时达此值后缩小窗口 |
-| `ack_repeat` | 2 | ACK 帧重复发送次数 |
-| `heartbeatcp_interval_ms` | 3000 | 心跳发送间隔（ms）|
-| `heartbeatcp_timeout_ms` | 10000 | 心跳超时断开门限（ms）|
-
-### 5.2 QAM 阶数选择
-
-| QAM | bits/符号 | 所需 SNR | 适用场景 |
-|-----|-----------|----------|----------|
-| 4 (QPSK) | 2 | ~10 dB | 恶劣信道、握手、控制命令 |
-| 16 | 4 | ~17 dB | **默认**，平衡速率与可靠性 |
-| 64 | 6 | ~23 dB | 良好信道，文件传输 |
-| 256 | 8 | ~30 dB | 优质短线缆，最大吞吐 |
-
-## 6. 平台回调接口
-
-使用 ATCP 必须实现 `atcp_platform_t` 中的三个回调：
-
-### 6.1 audio_write
-
-```c
-int (*audio_write)(const float *samples, int n_samples, int n_channels, void *user_data);
-```
-
-将音频采样写入输出设备（Speaker / DAC）。
-
-- `samples`：交错格式浮点数据（双声道时为 `[L0, R0, L1, R1, ...]`）
-- `n_samples`：**每通道**采样数
-- `n_channels`：通道数，下行固定为 2（差分双声道）
-- 返回值：实际写入的每通道采样数，`< 0` 表示错误
-
-### 6.2 audio_read
-
-```c
-int (*audio_read)(float *samples, int n_samples, int n_channels, void *user_data);
-```
-
-从输入设备（Mic / ADC）读取音频采样。
-
-- `n_samples`：请求的每通道采样数
-- `n_channels`：通道数
-- 返回值：实际读取的每通道采样数，`< 0` 表示错误
-
-### 6.3 get_time_ms
-
-```c
-uint32_t (*get_time_ms)(void *user_data);
-```
-
-返回当前系统时间（毫秒），用于心跳检测和 ARQ 超时计算。
-
-**平台实现示例：**
-
-| 平台 | audio_write / audio_read | get_time_ms |
-|------|--------------------------|-------------|
-| Windows | WASAPI / PortAudio | `GetTickCount()` |
-| Linux | ALSA / PulseAudio | `clock_gettime()` |
-| STM32 | DMA + DAC/ADC | `HAL_GetTick()` |
-| ESP32 | I2S Driver | `esp_timer_get_time() / 1000` |
-
-## 7. 状态码与错误处理
-
-| 状态码 | 值 | 说明 |
-|--------|-----|------|
-| `ATCP_OK` | 0 | 成功 |
-| `ATCP_ERR_INVALID_PARAM` | -1 | 参数无效 |
-| `ATCP_ERR_NO_MEMORY` | -2 | 内存分配失败 |
-| `ATCP_ERR_TIMEOUT` | -3 | 操作超时 |
-| `ATCP_ERR_CRC_FAIL` | -4 | CRC 校验失败 |
-| `ATCP_ERR_RS_DECODE_FAIL` | -5 | RS 解码失败（错误超过纠错能力）|
-| `ATCP_ERR_SYNC_FAIL` | -6 | 帧同步失败 |
-| `ATCP_ERR_HANDSHAKE_FAIL` | -7 | 握手失败 |
-| `ATCP_ERR_DISCONNECTED` | -8 | 连接已断开 |
-| `ATCP_ERR_BUSY` | -9 | 忙（上次操作未完成）|
-| `ATCP_ERR_BUFFER_FULL` | -10 | 发送缓冲区满 |
-| `ATCP_ERR_BUFFER_EMPTY` | -11 | 接收缓冲区空 |
-| `ATCP_ERR_NOT_CONNECTED` | -12 | 未连接状态下调用收发 |
-| `ATCP_ERR_QUALITY_LOW` | -13 | 链路质量过低 |
-
-## 8. 连接状态机
-
-```
-  atcp_create()
-      │
-      ▼
-   ┌──────┐  atcp_connect()   ┌────────────┐
-   │ IDLE │───────────────►│ CONNECTING  │
-   │      │  atcp_accept()    │ (握手中)    │
-   └──────┘                 └─────┬──────┘
-                                  │ 握手成功
-                                  ▼
-                           ┌────────────┐
-                           │ CONNECTED  │◄──── 正常通信
-                           └─────┬──────┘
-                                 │ 超时/主动断开
-                                 ▼
-                         ┌───────────────┐
-                         │ DISCONNECTED  │
-                         └───────────────┘
-```
-
-## 9. 高级用法：直接使用子层 API
-
-除了统一的高层 API，ATCP 也暴露了各协议层的接口，供高级用户按需组合使用。
-
-通过包含对应的层级头文件即可访问：
-
-```c
-#include <atcp/coding.h>      /* RS 编解码、CRC32 */
-#include <atcp/modulation.h>  /* QAM、OFDM、帧同步、信道估计 */
-#include <atcp/physical.h>    /* 差分编解码、AGC、CFO/SFO */
-#include <atcp/link.h>        /* 帧结构、握手、ARQ、ACK、心跳 */
-```
-
-**示例 —— 单独使用 RS 编解码：**
-
-```c
-#include <atcp/coding.h>
-
-atcp_rs_t rs;
-atcp_rs_init(&rs, 48);  /* 48 冗余符号，纠错 24 字节/块 */
-
-/* 编码 */
-uint8_t coded[4096];
-int coded_len = 0;
-atcp_rs_encode_blocks(&rs, data, data_len, coded, &coded_len);
-
-/* 解码（自动纠错） */
-uint8_t decoded[4096];
-int decoded_len = 0;
-atcp_rs_decode_blocks(&rs, coded, coded_len, decoded, &decoded_len);
-```
-
-**示例 —— 单独使用 QAM + OFDM：**
-
-```c
-#include <atcp/modulation.h>
-#include <atcp/config.h>
-
-atcp_config_t cfg = atcp_config_default();
-
-/* QAM 调制 */
-atcp_complex_t symbols[256];
-int n_sym = 0;
-atcp_qam_modulate(bits, n_bits, 16, symbols, &n_sym);
-
-/* OFDM 调制 */
-float time_samples[1024];
-int time_len = 0;
-atcp_ofdm_modulate(symbols, n_subs, &cfg, time_samples, &time_len);
-```
-
-## 10. 吞吐量参考
-
-以默认参数（44.1kHz 采样率，N_FFT=512）估算：
-
-| 模式 | QAM | 净吞吐量 |
-|------|-----|----------|
-| 独立帧 | QPSK | ~13 kbps |
-| 独立帧 | 16-QAM | ~26 kbps |
-| 连续流 | 16-QAM | ~47 kbps |
-| 连续流 | 64-QAM | ~71 kbps |
-| 连续流 | 256-QAM | ~95 kbps |
-
-**典型传输时间（连续流 + 16-QAM）：**
-
-| 数据量 | 时间 |
-|--------|------|
-| 1 KB | ~0.2s |
-| 10 KB | ~1.7s |
-| 100 KB | ~17s |
-| 1 MB | ~3 min |
-
-## 11. 常见问题
-
-**Q: 支持哪些平台？**
-A: 任何支持 C99 编译器的平台。已在 Windows (MSVC)、Linux (GCC)、STM32 (ARM GCC)、ESP32 (Xtensa GCC) 上验证构建。
-
-**Q: 是否需要外部依赖？**
-A: 不需要。ATCP 零外部依赖，仅使用 C 标准库和 `<math.h>`。Unix/Linux 需链接 `-lm`。
-
-**Q: 如何提高传输速率？**
-A: 提高 QAM 阶数（需信道 SNR 支持）、提高采样率（需双方声卡支持）、或减少 RS 冗余（`rs_nsym`，会降低纠错能力）。
-
-**Q: 握手阶段为什么总是用 QPSK？**
-A: 握手阶段尚未协商信道参数，使用最低阶调制（QPSK）确保在任何信道条件下都能成功建立连接。
-
-**Q: `atcp_tick()` 调用频率不规律会怎样？**
-A: 可能导致音频缓冲区溢出/欠载。建议使用定时器确保 10~15ms 的稳定调用周期。
-
-**Q: 如何处理连接断开？**
-A: 监测 `atcp_get_state()` 返回 `ATCP_STATE_DISCONNECTED`，然后重新调用 `atcp_connect()` / `atcp_accept()` 建立连接。
+主动或被动两端都会在握手停滞、长期收不到有效对端帧或重传耗尽时按配置退避。重连保持原角色，重置数据序号、应用暂存和在途音频。主动端单独重启时，被动端收到有效回显后可以直接更换会话。需要跨重启恢复的文件或命令应使用应用传输 ID、已确认偏移和最终回执。
+
+## 5. 配置表
+
+从 [`atcp_config_default()`](include/atcp/config.h) 开始覆盖。配置创建时复制，修改配置对象不会影响已有实例。改变设置时按需重建一端或两端。
+
+| 字段 | 默认值 | 作用和约束 |
+|---|---|---|
+| `sample_rate` | 44100 | 正整数，Hz，双方设备必须匹配 |
+| `n_fft / cp_len` | 512 / 32 | FFT 点数为 2 的幂且 ≤1024。前缀长度 1..`n_fft` |
+| `sub_low / sub_high` | 2 / 200 | 含两端，最低为 1，最高小于 `n_fft/2`。支持 17–256 个载波，满长 QPSK 码字最多占 63 个载荷符号 |
+| `n_train / train_seed` | 2 / 42 | 1–65535 个重复训练符号，种子 32 位。超长训练仍需满足帧时长限制并调整心跳周期 |
+| `rs_nsym` | 48 | 1–208 字节，确保容纳握手。每个码字最多携带 `244 − rs_nsym` 字节正文 |
+| `lead_in / lead_out` | 0 / 0 | 非负，每声道采样数。每次握手首个本地帧前、本地最终确认后各发送一次静音。设备需要唤醒时间时再设置 |
+| `amplitude` | 0.85 | 有限值，范围 (0,1]。IFFT 波形的线性倍数，实际峰值还取决于数据和设备增益 |
+| `tx_channels` | 2 | 2 表示差分交错，1 表示单声道。两端可不同 |
+| `qam_order` | 16 | 起始或固定阶数，支持 4、16、64、256、512、1024、2048、4096。起始值取双方较小值 |
+| `max_qam_order` | 1024 | 收发能力上限，须为支持的阶数且不小于起始值，双方取较小值 |
+| `max_codewords` | 3 | 1–3，双方取较小值。实际数量还受最长帧、窗口和本次提交的剩余量限制 |
+| `adaptive_modulation` | 1 | 非零启用。固定档测试在两端都设为 0 并设置相同起始阶数 |
+| `snr_margin_db` | 3.0 | 选档余量，须有限。增大使升档更保守 |
+| `window_size` | 4 | 本地频域平滑 0–256。0 或 1 关闭，偶数升到下一奇数并按有效载波数封顶 |
+| `pilot_interval` | 10 | 0–256，双方取较小值。0 关闭，实际导频数受空余子载波限制 |
+| `ack_timeout_ms` | 500 | 正数，基础重传期限。实际期限还考虑帧时长和 RTT |
+| `max_ack_miss` | 3 | 自适应发送连续超时达到门限后以 QPSK 重传，0 关闭 |
+| `ack_repeat` | 2 | 重复块、满窗重新开放时的 ACK 总次数上限 0–16。0 或 1 都只发一次 |
+| `heartbeat_interval_ms / heartbeat_timeout_ms` | 3000 / 10000 | 均为正数。超时应大于对端发送间隔，并留出最长物理帧和驱动排队时间 |
+| `reconnect_max_attempts / reconnect_backoff_ms` | 5 / 2000 | 非负。0 次关闭自动重连。退避按尝试次数翻倍，最多 8000 ms |
+| `session_seed` | 0 | 每次开机可换不同值，降低会话标识重复概率 |
+| `supported_features / required_features` | 1 / 0 | 本端支持与必需功能位，必需位必须在本端支持集合内。现有位 0 为 `ATCP_FEATURE_PIGGYBACK_ACK` |
+
+建议先用默认参数验证双工。需要验证宽带时，两端设置 `sub_high=205` 得 204 个载波。扩展到 `sub_high=228` 得 227 个载波。固定 2048 或 4096 阶必须同时提高 `max_qam_order`，建议限于实验。详见[速率比较](../docs/PROTOCOL.md)。
+
+## 6. 平台回调
+
+| 回调 | 契约 |
+|---|---|
+| `audio_write(samples, n, channels, user)` | 输入含 `n × channels` 个交错 float。双声道为 `[x0, −x0, x1, −x1, …]`，单声道为 `[x0, x1, …]`。返回实际接受的前缀长度，每声道计数 |
+| `audio_read(samples, n, channels, user)` | 始终请求 1 声道，写入有限的基带 float。差分采集先由平台还原 `(L−R)/2`。左右直接求和会抵消信号 |
+| `get_time_ms(user)` | 单调 `uint32_t` 毫秒计数器，允许自然回绕。不要用会被校时的日历时钟 |
+| `allocate(bytes, user)`、`deallocate(ptr, user)` | 同时设置或同时留空。使用 `ATCP_NO_HEAP` 时由平台分配并归还整块内存 |
+| `log(status, message, user)` | 可选，接收低频事件。握手成功为 `ATCP_OK`，拒绝和故障给出错误码。不要在回调中阻塞或再次调用本库 |
+
+音频回调返回 0 表示暂时没有空间或没有输入。负数、超过请求长度的返回值或非有限输入触发 `ATCP_ERR_IO`。回调结束后不得保留传入指针。DMA 或声卡线程可操作独立的采样队列，协议栈线程通过非阻塞回调交换数据。设备消耗时间要跟得上平均采样速率，避免长时间把整帧排在驱动队列中。
+
+## 7. 诊断与错误处理
+
+- `ATCP_OK` 为 0。`ATCP_ERR_BUSY` 表示当前无法提交或重复启动连接。`ATCP_ERR_BUFFER_FULL` 需要缩短提交。`ATCP_ERR_BUFFER_EMPTY` 表示本轮接收完成。`ATCP_ERR_NOT_CONNECTED` 需要先检查连接状态。
+- `ATCP_ERR_INVALID_PARAM` 检查空指针、长度和绑定布局。`ATCP_ERR_IO` 检查回调。`ATCP_ERR_TIMEOUT` 检查重试次数、双向音频和任务调度。握手失败可通过 `last_error` 区分 `ATCP_ERR_QUALITY_LOW` 和 `ATCP_ERR_PROFILE`。完整枚举见 [types.h](include/atcp/types.h)。
+- `frames_sent / frames_received` 统计新数据码字。`retransmit_count` 单列。`data_bursts / control_bursts` 计完整写出的物理帧，`data_samples / control_samples` 计实际写出的每声道采样。计数器可跨会话累积，`atcp_reset` 清零。
+- `throughput_bps` 按当前连接开始后应用实际读出的字节和时长计算。`qam_order_current` 为本端发送档，`last_data_order` 为最近实际调制的阶数。`tx_credit` 是发送窗口允许的新码字数，`atcp_send` 是否能复制一批新数据仍看其返回值。
+- `sync_failures` 表示训练匹配后信令不可用。`data_failures / control_failures / handshake_failures` 分别计可辨识的解码失败。`session_drops` 包括通过 RS 后数据或控制 CRC 校验失败，无法单独判定旧会话。`clock_offset_ppm` 的正负按本端接收采样步进定义。
+- `max_tx_wait_ms` 是从应用提交至开始调制的最长等待，`max_ack_wait_ms` 从 ACK 请求至编码。二者均不包括后续完整输出或对端返回所需时间。
+
+## 8. 真机和仿真
+
+按目标构建查询内存需求。默认配置在 Windows x64 上测得单声道实例 32,504 字节，双声道 34,680 字节。MSVC Win32 构建分别为 32,456 和 34,632 字节。`instance_bytes` 和 `atcp_memory_required` 都只计实例及其缓冲，另需预算共享 FFT、静态表、调用栈、分配器与用户音频队列。板端预算详见[开发指南](DEVELOPER_GUIDE.md)。
+
+Windows 上先构建 DLL，再使用 [README 的仿真命令](../README_CN.md)。勾选连续采样以按采样时钟计算速率。文件模式支持排队和整文件校验。接收中断会清理临时文件，正在传输的文件需要重新提交。文件校验与线路 CRC 用于完整性检查，需要身份验证或保密性时由上层提供。

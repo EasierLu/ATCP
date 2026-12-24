@@ -2,6 +2,7 @@
 #include "../common/math_utils.h"
 #include <math.h>
 #include <stddef.h>
+#include <limits.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -9,7 +10,7 @@
 
 float atcp_cfo_estimate_frac(const float *rx_samples, int cp_len, int n_fft)
 {
-    if (!rx_samples || cp_len <= 0 || n_fft <= 0)
+    if (!rx_samples || cp_len <= 0 || n_fft <= 0 || cp_len > n_fft || n_fft > INT_MAX - cp_len)
         return 0.0f;
 
     /*
@@ -31,8 +32,8 @@ float atcp_cfo_estimate_frac(const float *rx_samples, int cp_len, int n_fft)
 
     for (int k = 0; k < cp_len; k++) {
         p_re += rx_samples[k] * rx_samples[k + n_fft];
-        /* 使用延迟1采样近似Hilbert正交分量 */
-        if (k + n_fft + 1 < cp_len + n_fft + 1)
+        /* 最后一个采样没有符号内的后继，不能读到下一帧。 */
+        if (k + 1 < cp_len)
             p_im += rx_samples[k] * rx_samples[k + n_fft + 1];
     }
 
@@ -50,6 +51,7 @@ int atcp_cfo_estimate_int(const atcp_complex_t *rx_train_freq1,
                         const atcp_complex_t *tx_train,
                         int n_subs, int sub_low)
 {
+    (void)sub_low; /* 输入已按可用子载波区间截取，搜索使用相对偏移。 */
     if (!rx_train_freq1 || !rx_train_freq2 || !tx_train || n_subs <= 0)
         return 0;
 

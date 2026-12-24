@@ -22,8 +22,9 @@ atcp_status_t atcp_channel_update(atcp_complex_t *H, const atcp_complex_t *rx_pi
                               const atcp_complex_t *tx_pilot, int n_subs, float alpha);
 
 /* 信道响应平滑：对 H(k) 进行滑动窗口平均，减少噪声影响
- * window_size: 平滑窗口大小（奇数化，最小1） */
-atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size);
+ * scratch 至少能存放 n_subs 个复数，不能与 H 重叠。 */
+atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size,
+                                  atcp_complex_t *scratch);
 
 /* SNR估算：基于训练符号的误差向量幅度(EVM)
  * rx_train: 接收训练符号
@@ -32,5 +33,8 @@ atcp_status_t atcp_channel_smooth(atcp_complex_t *H, int n_subs, int window_size
  * 返回: SNR(dB)，负值表示质量极差 */
 float atcp_channel_estimate_snr(const atcp_complex_t *rx_train, const atcp_complex_t *tx_train,
                                 const atcp_complex_t *H, int n_subs);
+
+/* 两次已对齐的独立观测。h 输出均值，返回由差分噪声估计的 SNR。 */
+float atcp_channel_combine(atcp_complex_t *h, const atcp_complex_t *other, int subs);
 
 #endif

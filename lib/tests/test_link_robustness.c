@@ -12,228 +12,22 @@
  *   3. AWGN 不同 SNR 下连接与交付
  *   4. 持续压力(双向连续发送) 不崩溃、链路存活/恢复
  */
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <math.h>
-
-#include "atcp/atcp.h"
-#include "atcp/config.h"
-#include "atcp/platform.h"
-#include "atcp/types.h"
-#include "physical/diff_signal.h"
-
-static int g_pass = 0, g_fail = 0;
-#define CHECK(cond, msg) do { \
-    if (cond) { g_pass++; printf("  [PASS] %s\n", msg); } \
-    else { g_fail++; printf("  [FAIL] %s\n", msg); } \
-} while (0)
-
-/* ================= 虚拟时钟 + 信道速率预算 ================= */
-static uint32_t g_now_ms = 0;
-#define STEP_MS 10
-/* 真实感速率限制（可调）：设大值=整帧交付(近似 TCP 传输，接收端一次读到整帧)。 */
-#define TICK_BUDGET (1 << 30)
-static int g_bud_a2b, g_bud_b2a;
-static int g_rate_limit = 0;   /* >0: 每 tick 每方向最多传输的样本数(实时限速)；0=整帧不限速 */
-static long g_tx_a2b = 0;       /* A->B 已传输的单声道样本数(按空口时间计吞吐) */
-#define MP_HIST 48   /* 多径 FIR 历史长度（应 > 最大抽头延迟） */
-
-/* ================= 浮点 FIFO ================= */
-#define FIFO_CAP (1 << 20)
-typedef struct { float *buf; int head, tail; } fifo_t;
-static void fifo_init(fifo_t *f) { f->buf = (float *)malloc(sizeof(float) * FIFO_CAP); f->head = f->tail = 0; }
-static void fifo_free(fifo_t *f) { free(f->buf); f->buf = NULL; }
-static void fifo_clear(fifo_t *f) { f->head = f->tail = 0; }
-static void fifo_push(fifo_t *f, const float *s, int n)
-{
-    for (int i = 0; i < n; i++) {
-        int nt = (f->tail + 1) % FIFO_CAP;
-        if (nt == f->head) f->head = (f->head + 1) % FIFO_CAP; /* 满则丢最旧 */
-        f->buf[f->tail] = s[i];
-        f->tail = nt;
-    }
-}
-static int fifo_pop(fifo_t *f, float *s, int n)
-{
-    int i = 0;
-    while (i < n && f->head != f->tail) { s[i++] = f->buf[f->head]; f->head = (f->head + 1) % FIFO_CAP; }
-    return i;
-}
-
-/* ================= 信道（双向 FIFO + 损伤） ================= */
-typedef struct {
-    fifo_t a2b, b2a;   /* 单声道基带 */
-    double snr_db;     /* AWGN 目标 SNR；>=100 视为无噪 */
-    int blackout;      /* 1 = 两方向均丢弃（模拟完全断链） */
-    int block_a2b;     /* 1 = 仅阻断 A->B */
-    int block_b2a;     /* 1 = 仅阻断 B->A */
-    uint32_t rng;
-    /* 多径 FIR（频率选择性），各方向独立历史 */
-    int mp_n; int mp_delay[8]; double mp_gain[8];
-    float mp_hist_a2b[MP_HIST], mp_hist_b2a[MP_HIST];
-    /* 幅度失真 */
-    int dist_en; double gain_lin, clip;
-    /* 瑞利慢衰落（乘性包络），各方向独立时间 */
-    int fade_en; double doppler; double fade_t_a2b, fade_t_b2a;
-} channel_t;
-
-static float gauss(channel_t *ch)
-{
-    ch->rng = ch->rng * 1664525u + 1013904223u; float u1 = ((ch->rng >> 8) & 0xFFFFFF) / (float)0x1000000;
-    ch->rng = ch->rng * 1664525u + 1013904223u; float u2 = ((ch->rng >> 8) & 0xFFFFFF) / (float)0x1000000;
-    if (u1 < 1e-7f) u1 = 1e-7f;
-    return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
-}
-static void apply_multipath(channel_t *ch, float *mono, int n, int is_a)
-{
-    if (ch->mp_n <= 1) return;   /* 仅直达径 → 无多径 */
-    float *hist = is_a ? ch->mp_hist_a2b : ch->mp_hist_b2a;
-    static float ybuf[65536];
-    for (int i = 0; i < n; i++) {
-        double acc = 0;
-        for (int k = 0; k < ch->mp_n; k++) {
-            int j = i - ch->mp_delay[k];
-            float x = (j >= 0) ? mono[j] : hist[MP_HIST + j];
-            acc += ch->mp_gain[k] * x;
-        }
-        ybuf[i] = (float)acc;
-    }
-    if (n >= MP_HIST) memcpy(hist, mono + (n - MP_HIST), MP_HIST * sizeof(float));
-    else { memmove(hist, hist + n, (MP_HIST - n) * sizeof(float)); memcpy(hist + (MP_HIST - n), mono, (size_t)n * sizeof(float)); }
-    memcpy(mono, ybuf, (size_t)n * sizeof(float));
-}
-
-static double fade_env(double t, double fd)
-{
-    /* Jakes 正弦和法，N=8 振荡器 → 瑞利包络，归一化到单位均值功率 */
-    const int N = 8;
-    double I = 0, Q = 0;
-    for (int nn = 0; nn < N; nn++) {
-        double theta = 6.28318530718 * (nn + 1) / (4 * N + 2);
-        double phi   = 6.28318530718 * ((nn * 37 + 11) % N) / N;
-        double w = 6.28318530718 * fd * cos(theta);
-        I += cos(w * t + phi);
-        Q += sin(w * t + phi);
-    }
-    return sqrt((I * I + Q * Q) / N);
-}
-
-static void impair(channel_t *ch, float *mono, int n, int is_a)
-{
-    apply_multipath(ch, mono, n, is_a);   /* 多径（线性时不变） */
-
-    /* 噪声底噪参考功率：取衰落前(未衰落)信号功率，使深衰落时有效 SNR 正确下降 */
-    double refp = 0; for (int i = 0; i < n; i++) refp += (double)mono[i] * mono[i];
-    refp /= (n > 0 ? n : 1);
-
-    if (ch->fade_en && ch->doppler > 0) {   /* 瑞利慢衰落（乘性包络） */
-        double *tp = is_a ? &ch->fade_t_a2b : &ch->fade_t_b2a;
-        double dt = 1.0 / 44100.0;
-        for (int i = 0; i < n; i++) mono[i] = (float)(mono[i] * fade_env(*tp + i * dt, ch->doppler));
-        *tp += n * dt;
-    }
-    if (ch->dist_en) {                      /* 幅度失真：增益 + tanh 软削波 */
-        double c = ch->clip;
-        for (int i = 0; i < n; i++) {
-            float v = (float)(mono[i] * ch->gain_lin);
-            if (c > 0) v = (float)(c * tanh(v / c));
-            mono[i] = v;
-        }
-    }
-    if (ch->snr_db < 100.0 && refp >= 1e-12) {  /* AWGN：噪声底噪相对未衰落功率固定 */
-        double npow = refp / pow(10.0, ch->snr_db / 10.0);
-        float nstd = (float)sqrt(npow);
-        for (int i = 0; i < n; i++) mono[i] += nstd * gauss(ch);
-    }
-}
-
-/* ================= 端点 ================= */
-typedef struct { channel_t *ch; int is_a; } endpoint_t;
-
-static uint32_t cb_time(void *ud) { (void)ud; return g_now_ms; }
-
-static int cb_write(const float *s, int n, int ch_count, void *ud)
-{
-    (void)ch_count;
-    endpoint_t *ep = (endpoint_t *)ud; channel_t *ch = ep->ch;
-    if (n <= 0) return 0;
-    static float mono[65536];
-    if (n > 65536) n = 65536;
-    atcp_diff_decode_interleaved(s, n, mono);   /* 交错立体声 -> 单声道基带 */
-    int blocked = ch->blackout || (ep->is_a ? ch->block_a2b : ch->block_b2a);
-    if (blocked) return n;   /* 阻断：假装已发送但丢弃（模拟信道中断） */
-    int *bud = ep->is_a ? &g_bud_a2b : &g_bud_b2a;
-    int allow = n; if (allow > *bud) allow = *bud; if (allow < 0) allow = 0;
-    if (allow > 0) {
-        impair(ch, mono, allow, ep->is_a);
-        fifo_push(ep->is_a ? &ch->a2b : &ch->b2a, mono, allow);
-        *bud -= allow;
-        if (ep->is_a) g_tx_a2b += allow;
-    }
-    return allow;   /* 部分写入：实例保留剩余下 tick 继续（背压） */
-}
-
-static int cb_read(float *s, int n, int ch_count, void *ud)
-{
-    (void)ch_count;
-    endpoint_t *ep = (endpoint_t *)ud; channel_t *ch = ep->ch;
-    fifo_t *f = ep->is_a ? &ch->b2a : &ch->a2b;
-    return fifo_pop(f, s, n);
-}
-
-/* ================= 测试基础设施 ================= */
-
-static atcp_config_t fast_cfg(void)
-{
-    atcp_config_t cfg = atcp_config_default();
-    /* 加速重连相关时序，便于测试（不改变协议逻辑） */
-    cfg.heartbeatcp_interval_ms = 500;
-    cfg.heartbeatcp_timeout_ms  = 2000;
-    cfg.reconnect_backoff_ms    = 300;
-    cfg.reconnect_max_attempts  = 30;
-    return cfg;
-}
-
-/* 推进一个 tick：重置本 tick 的信道预算 + 时间 + 依次驱动两实例 */
-static void tick_both(atcp_instance_t *a, atcp_instance_t *b)
-{
-    int lim = (g_rate_limit > 0) ? g_rate_limit : TICK_BUDGET;
-    g_bud_a2b = lim; g_bud_b2a = lim;
-    /* 限速时，虚拟时钟按空口时间(样本/采样率)推进，使 ARQ 超时与真实 RTT 一致；否则用 STEP_MS */
-    g_now_ms += (g_rate_limit > 0) ? (uint32_t)((long)g_rate_limit * 1000 / 44100) : STEP_MS;
-    atcp_tick(a);
-    atcp_tick(b);
-}
-
-static void run(atcp_instance_t *a, atcp_instance_t *b, int ticks)
-{
-    for (int i = 0; i < ticks; i++) {
-        tick_both(a, b);
-    }
-}
-
-/* 运行直到双方 CONNECTED 或超时，返回所用 tick 数（-1=超时） */
-static int wait_connected(atcp_instance_t *a, atcp_instance_t *b, int max_ticks)
-{
-    for (int i = 0; i < max_ticks; i++) {
-        tick_both(a, b);
-        if (atcp_get_state(a) == ATCP_STATE_CONNECTED &&
-            atcp_get_state(b) == ATCP_STATE_CONNECTED)
-            return i + 1;
-    }
-    return -1;
-}
+#include "link_fixture.h"
+#include "link/handshake.h"
+#include "coding/reed_solomon.h"
+#include "modulation/burst.h"
+#include "modulation/ofdm.h"
 
 /* 发送端发一段数据，运行若干 tick，检查接收端能收到相同内容 */
 static int deliver_ok(atcp_instance_t *tx, atcp_instance_t *rx, const char *msg, int ticks)
 {
-    atcp_send(tx, (const uint8_t *)msg, strlen(msg) + 1);
+    size_t len = strlen(msg) + 1;
+    if (atcp_send(tx, (const uint8_t *)msg, len) != ATCP_OK) return 0;
     uint8_t buf[512]; size_t got = 0;
     for (int i = 0; i < ticks; i++) {
         tick_both(tx, rx);
         if (atcp_recv(rx, buf, sizeof(buf), &got) == ATCP_OK && got > 0) {
-            if (strcmp((const char *)buf, msg) == 0) return 1;
+            if (got == len && memcmp(buf, msg, len) == 0) return 1;
         }
     }
     return 0;
@@ -245,44 +39,10 @@ static const char *st(atcp_state_t s)
     case ATCP_STATE_IDLE: return "IDLE";
     case ATCP_STATE_CONNECTING: return "CONNECTING";
     case ATCP_STATE_CONNECTED: return "CONNECTED";
-    case ATCP_STATE_DISCONNECTING: return "DISCONNECTING";
     case ATCP_STATE_DISCONNECTED: return "DISCONNECTED";
     case ATCP_STATE_RECONNECTING: return "RECONNECTING";
     default: return "?";
     }
-}
-
-typedef struct {
-    channel_t ch;
-    endpoint_t epA, epB;
-    atcp_platform_t pa, pb;
-    atcp_instance_t *a, *b;
-} pair_t;
-
-static void pair_make(pair_t *P, double snr_db)
-{
-    memset(P, 0, sizeof(*P));
-    fifo_init(&P->ch.a2b); fifo_init(&P->ch.b2a);
-    P->ch.snr_db = snr_db; P->ch.blackout = 0; P->ch.rng = 0x12345678u;
-    P->epA.ch = &P->ch; P->epA.is_a = 1;
-    P->epB.ch = &P->ch; P->epB.is_a = 0;
-
-    atcp_config_t cfg = fast_cfg();
-    memset(&P->pa, 0, sizeof(P->pa));
-    P->pa.audio_write = cb_write; P->pa.audio_read = cb_read; P->pa.get_time_ms = cb_time; P->pa.user_data = &P->epA;
-    memset(&P->pb, 0, sizeof(P->pb));
-    P->pb.audio_write = cb_write; P->pb.audio_read = cb_read; P->pb.get_time_ms = cb_time; P->pb.user_data = &P->epB;
-
-    P->a = atcp_create(&cfg, &P->pa);
-    P->b = atcp_create(&cfg, &P->pb);
-    atcp_connect(P->a);
-    atcp_accept(P->b);
-}
-
-static void pair_free(pair_t *P)
-{
-    atcp_destroy(P->a); atcp_destroy(P->b);
-    fifo_free(&P->ch.a2b); fifo_free(&P->ch.b2a);
 }
 
 /* ================= 场景 ================= */
@@ -309,6 +69,11 @@ static void scenario_blackout(void)
     CHECK(t >= 0, "初次连接");
     if (t < 0) { pair_free(&P); return; }
 
+    /* 先推进两端序号，不能只验证从未发过数据的空闲链路。 */
+    CHECK(deliver_ok(P.a, P.b, "before outage A", 100), "断链前下行交付");
+    CHECK(deliver_ok(P.b, P.a, "before outage B", 100), "断链前上行交付");
+    run(P.a, P.b, 10);
+
     /* 断链 4s（> 心跳超时 2s），迫使双方检测到掉线 */
     P.ch.blackout = 1;
     run(P.a, P.b, 400);
@@ -326,8 +91,10 @@ static void scenario_blackout(void)
     }
     printf("  恢复用时 %d ticks，A=%s B=%s\n", recovered, st(atcp_get_state(P.a)), st(atcp_get_state(P.b)));
     CHECK(recovered >= 0, "断链后应自动重连回到 CONNECTED");
-    if (recovered >= 0)
+    if (recovered >= 0) {
         CHECK(deliver_ok(P.a, P.b, "AFTER-RECONNECT payload OK", 600), "重连后数据可继续交付");
+        CHECK(deliver_ok(P.b, P.a, "reverse after reconnect", 600), "重连后反向数据可继续交付");
+    }
     pair_free(&P);
 }
 
@@ -429,9 +196,11 @@ static void scenario_fading(void)
 static void scenario_throughput(void)
 {
     printf("\n=== 场景8: 吞吐(尽量跑满理论速度) — 单向 A->B 满负荷, 按空口时间计 goodput ===\n");
-    /* 整帧/tick(帧对齐，避免子符号块使 AGC/解调失稳)；tick_both 同步按空口时间推进时钟。
-     * 取 QPSK 最坏帧(n_train + 1信令场 + 6数据 = 9 符号)为预算, 保证任意阶数下整帧写入不被截断。 */
-    g_rate_limit = 9 * (512 + 32);   /* = 4896 */
+    /* 用 QPSK 整帧作每 tick 的采样预算，统计吞吐时仅计实际写出的采样。 */
+    atcp_config_t cfg = fast_cfg();
+    int symbol_samples = cfg.n_fft + cfg.cp_len;
+    cfg.qam_order = 4;
+    g_rate_limit = (cfg.n_train + 1 + atcp_frame_calc_ofdm_symbols(255, &cfg)) * symbol_samples;
     pair_t P; pair_make(&P, 200.0);          /* 干净信道测上限 */
     int t = wait_connected(P.a, P.b, 8000);
     CHECK(t >= 0, "吞吐测试初始连接");
@@ -442,27 +211,32 @@ static void scenario_throughput(void)
     for (int i = 0; i < (int)sizeof(payload); i++) payload[i] = (uint8_t)(i * 31 + 7);
     g_tx_a2b = 0;   /* 连接后开始计量空口时间 */
     long delivered = 0;
+    int intact = 1;
     uint8_t buf[4096]; size_t got;
     int ticks = 4000;
     for (int i = 0; i < ticks; i++) {
         atcp_send(P.a, payload, sizeof(payload));   /* 满负荷：tx 空闲即再灌入(BUSY 时忽略) */
         tick_both(P.a, P.b);
-        while (atcp_recv(P.b, buf, sizeof(buf), &got) == ATCP_OK && got > 0) delivered += (long)got;
+        while (atcp_recv(P.b, buf, sizeof(buf), &got) == ATCP_OK && got > 0) {
+            for (size_t j = 0; j < got; j++) {
+                if (buf[j] != payload[((size_t)delivered + j) % sizeof(payload)]) intact = 0;
+            }
+            delivered += (long)got;
+        }
     }
     double airtime_s = (double)g_tx_a2b / 44100.0;   /* A 已发射的空口时长 */
     double ach_kbps = airtime_s > 0 ? delivered * 8.0 / airtime_s / 1000.0 : 0;
 
-    /* 理论上限(链路层有效载荷, 按当前协商的 QAM 阶数) */
-    atcp_config_t cfg = fast_cfg();
-    int n_subs = cfg.sub_high - cfg.sub_low + 1;
-    int qam = atcp_get_stats(P.a).qam_order_current; if (qam < 4) qam = cfg.qam_order;
-    int bps = 0; { int tmp = qam; while (tmp > 1) { bps++; tmp >>= 1; } }
-    int symbol_samples = cfg.n_fft + cfg.cp_len;
-    int n_data = ((255 * 8 + bps - 1) / bps + n_subs - 1) / n_subs;
-    double sym_per_s = (double)cfg.sample_rate / symbol_samples;
-    double code_rate = (255.0 - cfg.rs_nsym) / 255.0;
-    double frame_eff = (double)n_data / (cfg.n_train + 1 + n_data);   /* +1: 每帧含 1 个 QPSK 信令场符号 */
-    double theo_kbps = (double)n_subs * bps * sym_per_s * code_rate * frame_eff / 1000.0;
+    /* 按协商后的聚合上限计算满载帧，包含训练与信令开销。 */
+    int qam = atcp_get_stats(P.a).qam_order_current;
+    cfg.qam_order = qam;
+    atcp_diagnostics_t diag = {0};
+    atcp_get_diagnostics(P.a, &diag);
+    int words = atcp_frame_word_limit(&cfg, qam, diag.max_codewords);
+    int n_data = atcp_frame_calc_ofdm_symbols(255 * words, &cfg);
+    int frame_samples = (cfg.n_train + 1 + n_data) * symbol_samples;
+    int max_payload = atcp_frame_capacity(&cfg) * words;
+    double theo_kbps = max_payload * 8.0 * cfg.sample_rate / frame_samples / 1000.0;
 
     printf("  QAM=%d 理论上限≈%.1f kbps, 实测 goodput=%.1f kbps (%.0f%%), 交付=%ld B, 空口=%.1fs, A.tx_frames=%u 重传=%u reconn=%u  [B: state=%d frames_rx=%u snr=%.1f]\n",
            qam, theo_kbps, ach_kbps, theo_kbps > 0 ? ach_kbps / theo_kbps * 100.0 : 0, delivered, airtime_s,
@@ -470,7 +244,258 @@ static void scenario_throughput(void)
            (int)atcp_get_state(P.b), atcp_get_stats(P.b).frames_received, atcp_get_stats(P.b).snr_db);
     CHECK(delivered >= 2048 && atcp_get_state(P.b) == ATCP_STATE_CONNECTED,
           "满负荷压力下应持续交付且链路存活");
+    CHECK(intact && n_data > 0 && ach_kbps <= theo_kbps, "交付字节正确且净吞吐不超过满帧上限");
     g_rate_limit = 0;
+    pair_free(&P);
+}
+
+static void scenario_slow_reader(void)
+{
+    pair_t P;
+    uint8_t bytes[8192];
+    size_t n = 0;
+    int valid = 1;
+    atcp_diagnostics_t diag = {0};
+    g_rate_limit = 441;
+    pair_make(&P, 200.0);
+    CHECK(wait_connected(P.a, P.b, 500) >= 0, "慢读测试建链");
+    for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)(i * 19 + i / 251);
+    CHECK(atcp_send(P.a, bytes, sizeof(bytes)) == ATCP_OK, "提交满缓冲区");
+    run(P.a, P.b, 4000);
+    atcp_get_diagnostics(P.a, &diag);
+    CHECK(diag.protocol_version == ATCP_PROTOCOL_VERSION && diag.tx_credit == 0 && diag.window_probes > 0,
+          "接收暂停 40 秒，零窗口由低频探测维持");
+    CHECK(atcp_get_stats(P.a).retransmit_count == 0 && atcp_get_stats(P.a).reconnect_count == 0 &&
+          atcp_get_stats(P.b).reconnect_count == 0, "慢读期间无数据重传或重连");
+    P.ch.block_b2a = 1;
+    valid = read_and_compare(P.b, bytes, sizeof(bytes), &n);
+    run(P.a, P.b, 40);  /* 丢弃主动窗口更新及其副本 */
+    P.ch.block_b2a = 0;
+    for (int i = 0; i < 1400 && valid && n < sizeof(bytes); i++) {
+        tick_both(P.a, P.b);
+        valid = read_and_compare(P.b, bytes, sizeof(bytes), &n);
+    }
+    run(P.a, P.b, 100);
+    CHECK(valid && n == sizeof(bytes) && read_and_compare(P.b, bytes, sizeof(bytes), &n) &&
+          atcp_get_stats(P.a).retransmit_count == 0, "探测恢复丢失的窗口更新，逐字节无重复");
+    pair_free(&P);
+    g_rate_limit = 0;
+}
+
+static void scenario_session_isolation(void)
+{
+    pair_t P;
+    static float old_hello[12000], old_data[12000];
+    const uint8_t stale[] = "from previous session";
+    size_t n;
+    uint8_t buf[64];
+    pair_make(&P, 200.0);
+    g_bud_a2b = TICK_BUDGET;
+    atcp_tick(P.a);
+    int nh = fifo_pop(&P.ch.a2b, old_hello, 12000);
+    fifo_push(&P.ch.a2b, old_hello, nh);
+    CHECK(nh > 0 && wait_connected(P.a, P.b, 500) >= 0, "保存第一轮握手");
+    CHECK(atcp_send(P.a, stale, sizeof(stale)) == ATCP_OK, "旧会话提交");
+    g_bud_a2b = TICK_BUDGET;
+    atcp_tick(P.a);
+    int nd = fifo_pop(&P.ch.a2b, old_data, 12000);
+    CHECK(nd > 0 && atcp_disconnect(P.a) == ATCP_OK && atcp_connect(P.a) == ATCP_OK &&
+          wait_connected(P.a, P.b, 300) >= 0, "主动端独立重启时响应端可安全换会话");
+    fifo_push(&P.ch.a2b, old_data, nd);
+    fifo_push(&P.ch.a2b, old_hello, nh);
+    run(P.a, P.b, 30);
+    CHECK(atcp_get_state(P.b) == ATCP_STATE_CONNECTED &&
+          atcp_recv(P.b, buf, sizeof(buf), &n) == ATCP_ERR_BUFFER_EMPTY &&
+          atcp_get_stats(P.b).frames_received == 0, "旧数据和旧 HELLO 不改变新会话");
+    CHECK(deliver_ok(P.a, P.b, "fresh", 100) && deliver_ok(P.b, P.a, "reply", 100),
+          "新会话同序号双向交付");
+    pair_free(&P);
+}
+
+/* 复用真实 HELLO 的训练和信令，替换其正文后重算 CRC、RS 和调制。
+ * 这样拒绝未知版本必须发生在握手层，不能靠破坏信号或校验码使测试通过。 */
+static int replace_hello_version(float *wave, int count, const atcp_config_t *cfg, uint8_t version)
+{
+    atcp_frame_plan_t plan;
+    atcp_rs_t rs;
+    uint8_t msg[ATCP_HS_MSG_SIZE], payload[ATCP_CODEWORD_BYTES], coded[ATCP_CODEWORD_BYTES];
+    int samples = atcp_ofdm_symbol_samples(cfg);
+    int subs = atcp_ofdm_num_subcarriers(cfg);
+    int size, bit = 0, pos = (cfg->n_train + 1) * samples;
+    if (!samples || !subs || subs > 256 ||
+        atcp_handshake_encode(cfg, 0x12345678u, 0, msg) != ATCP_OK ||
+        atcp_frame_plan(cfg, ATCP_BURST_HANDSHAKE, 4, 1, sizeof(msg), 0, &plan) != ATCP_OK ||
+        count != pos + samples * plan.data_symbols)
+        return 0;
+    msg[0] = version;
+    if (atcp_frame_build_session(0, ATCP_FRAME_HANDSHAKE, ATCP_HS_HELLO, msg, sizeof(msg), 0,
+                                 payload, sizeof(payload), &size) != ATCP_OK ||
+        atcp_rs_init(&rs, cfg->rs_nsym) != ATCP_OK ||
+        atcp_rs_encode_short(&rs, payload, size, coded, plan.bytes_per_word) != ATCP_OK)
+        return 0;
+    atcp_burst_scramble(coded, plan.bytes_per_word, plan.signal);
+    for (int i = 0; i < plan.data_symbols; i++) {
+        atcp_complex_t freq[256];
+        int written;
+        atcp_burst_map(coded, plan.bytes_per_word, &bit, atcp_qam_profile(4), 0, i, freq, subs);
+        if (atcp_ofdm_modulate(freq, subs, cfg, wave + pos, &written) != ATCP_OK ||
+            written != samples) return 0;
+        for (int j = 0; j < written; j++) wave[pos++] *= cfg->amplitude;
+    }
+    return bit == plan.bytes_per_word * 8;
+}
+
+static void scenario_foreign_version(void)
+{
+    pair_t P;
+    static float hello[12000];
+    atcp_config_t cfg = fast_cfg();
+    atcp_diagnostics_t diag = {0};
+    pair_make_config(&P, 200.0, cfg);
+    g_bud_a2b = g_bud_b2a = TICK_BUDGET;
+    atcp_tick(P.a);
+    int n = fifo_pop(&P.ch.a2b, hello, 12000);
+    CHECK(replace_hello_version(hello, n, &cfg, 2), "构造携带协议号 2 的完整握手波形");
+    fifo_push(&P.ch.a2b, hello, n);
+    CHECK(atcp_tick(P.b) == ATCP_OK && atcp_get_diagnostics(P.b, &diag) == ATCP_OK &&
+          diag.last_error == ATCP_ERR_PROFILE && diag.peer_protocol_version == 2 &&
+          !diag.protocol_version && !diag.session_id && !diag.negotiated_features &&
+          atcp_get_state(P.b) == ATCP_STATE_CONNECTING && P.ch.b2a.head == P.ch.b2a.tail,
+          "协议号不符时保留对端版本，不发送应答或建立会话");
+    CHECK(wait_connected(P.a, P.b, 100) >= 0 && atcp_get_diagnostics(P.b, &diag) == ATCP_OK &&
+          diag.last_error == ATCP_OK && diag.protocol_version == ATCP_PROTOCOL_VERSION &&
+          diag.peer_protocol_version == ATCP_PROTOCOL_VERSION && diag.session_id,
+          "收到当前版本重试后建链，清除上次握手错误");
+    uint32_t session = diag.session_id;
+    fifo_push(&P.ch.a2b, hello, n);
+    run(P.a, P.b, 10);
+    CHECK(atcp_get_diagnostics(P.b, &diag) == ATCP_OK && diag.session_id == session &&
+          diag.peer_protocol_version == ATCP_PROTOCOL_VERSION && diag.last_error == ATCP_OK &&
+          deliver_ok(P.a, P.b, "current session", 100), "未知版本 HELLO 不覆盖已建立会话的诊断");
+    pair_free(&P);
+}
+
+static void scenario_profiles(void)
+{
+    pair_t P;
+    atcp_config_t cfg = fast_cfg();
+    atcp_config_t other = cfg;
+    atcp_diagnostics_t diag = {0}, remote = {0};
+    other.sample_rate = 48000;
+    pair_make_ex(&P, 200.0, &cfg, &other, cb_read);
+    run(P.a, P.b, 100);
+    CHECK(atcp_get_diagnostics(P.b, &diag) == ATCP_OK && diag.last_error == ATCP_ERR_PROFILE &&
+          diag.peer_protocol_version == ATCP_PROTOCOL_VERSION &&
+          atcp_get_state(P.b) != ATCP_STATE_CONNECTED, "采样率不一致可诊断");
+    pair_free(&P);
+
+    other = cfg;
+    other.max_codewords = 2;
+    other.max_qam_order = 512;
+    other.pilot_interval = 0;
+    other.supported_features = 0;
+    pair_make_ex(&P, 200.0, &cfg, &other, cb_read);
+    CHECK(wait_connected(P.a, P.b, 50) >= 0 &&
+          atcp_get_diagnostics(P.a, &diag) == ATCP_OK && atcp_get_diagnostics(P.b, &remote) == ATCP_OK &&
+          diag.max_qam_order == 512 && remote.max_qam_order == 512 &&
+          diag.max_codewords == 2 && remote.max_codewords == 2 &&
+          diag.session_id && diag.session_id == remote.session_id &&
+          !diag.negotiated_features && !remote.negotiated_features, "双方使用相同会话及能力交集");
+    CHECK(deliver_ok(P.a, P.b, "down", 100) && deliver_ok(P.b, P.a, "up", 100),
+          "关闭可选的捎带 ACK 仍可双向传输");
+    pair_free(&P);
+
+    cfg.required_features = ATCP_FEATURE_PIGGYBACK_ACK;
+    pair_make_ex(&P, 200.0, &cfg, &other, cb_read);
+    run(P.a, P.b, 100);
+    CHECK(atcp_get_diagnostics(P.b, &diag) == ATCP_OK && diag.last_error == ATCP_ERR_PROFILE &&
+          !diag.session_id && atcp_get_state(P.b) != ATCP_STATE_CONNECTED, "必需能力缺失时拒绝建链");
+    pair_free(&P);
+}
+
+static void scenario_partial_duplex(void)
+{
+    pair_t P;
+    atcp_config_t cfg = fast_cfg();
+    uint8_t a[4096], b[4096];
+    size_t na = 0, nb = 0;
+    int valid = 1;
+    printf("\n=== 双向限速：每 10ms 最多 441 个采样，交错传输数据和 ACK ===\n");
+    g_rate_limit = 441;
+    cfg.adaptive_modulation = 0;
+    cfg.ack_timeout_ms = 1000;
+    pair_make_config(&P, 200.0, cfg);
+    int t = wait_connected(P.a, P.b, 500);
+    CHECK(t >= 0, "分段收发握手成功");
+    if (t >= 0) {
+        for (size_t i = 0; i < sizeof(a); i++) {
+            a[i] = (uint8_t)(i * 19 + i / 17);
+            b[i] = (uint8_t)(i * 13 + i / 29);
+        }
+        CHECK(atcp_send(P.a, a, sizeof(a)) == ATCP_OK &&
+              atcp_send(P.b, b, sizeof(b)) == ATCP_OK, "双向数据入队");
+        for (int i = 0; i < 1500 && valid; i++) {
+            tick_both(P.a, P.b);
+            valid = read_and_compare(P.a, b, sizeof(b), &na) &&
+                    read_and_compare(P.b, a, sizeof(a), &nb);
+            if (na == sizeof(b) && nb == sizeof(a)) break;
+        }
+        printf("  A.rx=%zu B.rx=%zu retx=%u/%u\n", na, nb,
+               atcp_get_stats(P.a).retransmit_count, atcp_get_stats(P.b).retransmit_count);
+        CHECK(valid && na == sizeof(b) && nb == sizeof(a), "双向短写时逐字节完整交付");
+        CHECK(atcp_get_stats(P.a).reconnect_count == 0 && atcp_get_stats(P.b).reconnect_count == 0,
+              "正常背压无需重连");
+        CHECK(atcp_get_stats(P.a).qam_order_current == 16 && atcp_get_stats(P.b).qam_order_current == 16,
+              "握手后保留固定阶数设置");
+    }
+    pair_free(&P);
+    g_rate_limit = 0;
+}
+
+static void scenario_custom_config(void)
+{
+    pair_t P;
+    atcp_config_t cfg = fast_cfg();
+    cfg.qam_order = 256;
+    cfg.adaptive_modulation = 0;
+    cfg.n_train = 3;
+    cfg.train_seed = 12345;
+    cfg.rs_nsym = 64;
+    pair_make_config(&P, 200.0, cfg);
+    int t = wait_connected(P.a, P.b, 300);
+    CHECK(t >= 0, "自定义训练序列和 256-QAM 可建链");
+    if (t >= 0) {
+        CHECK(atcp_get_stats(P.a).qam_order_current == 256 &&
+              atcp_get_stats(P.b).qam_order_current == 256, "256-QAM 协商无截断");
+        CHECK(deliver_ok(P.a, P.b, "custom training", 250), "握手后使用原训练参数收发");
+    }
+    pair_free(&P);
+
+    cfg.n_fft = 1024;
+    cfg.cp_len = 64;
+    cfg.sub_high = 257; /* 256 个子载波，含 CP 的总符号长度超过 1024 */
+    cfg.n_train = 1;
+    cfg.qam_order = 64;
+    pair_make_config(&P, 200.0, cfg);
+    CHECK(wait_connected(P.a, P.b, 300) >= 0 && deliver_ok(P.a, P.b, "long symbol", 250),
+          "1024 点 FFT 加 CP 的单训练符号可收发");
+    pair_free(&P);
+}
+
+static void scenario_lost_final_confirmation(void)
+{
+    pair_t P;
+    pair_make(&P, 200.0);
+    tick_both(P.a, P.b);
+    P.ch.block_b2a = 1;
+    tick_both(P.a, P.b);
+    CHECK(atcp_get_state(P.a) == ATCP_STATE_CONNECTING && atcp_get_state(P.b) == ATCP_STATE_CONNECTED,
+          "丢失最终确认时发起方仍等待，不能自行建链");
+    P.ch.block_b2a = 0;
+    CHECK(wait_connected(P.a, P.b, 50) >= 0, "重发最终确认后建链");
+    run(P.a, P.b, 240);
+    CHECK(atcp_get_stats(P.a).reconnect_count == 0 && atcp_get_stats(P.b).reconnect_count == 0 &&
+          deliver_ok(P.a, P.b, "handshake retry", 100), "重复确认不触发重连");
     pair_free(&P);
 }
 
@@ -518,10 +543,25 @@ static void scenario_stress(double snr, const char *label)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "session") == 0) {
+        scenario_slow_reader();
+        scenario_session_isolation();
+        scenario_foreign_version();
+        scenario_profiles();
+        printf("\n(session) %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail > 0;
+    }
     if (argc > 1 && strcmp(argv[1], "tp") == 0) { scenario_throughput(); printf("\n(tp) %d passed, %d failed\n", g_pass, g_fail); return g_fail > 0 ? 1 : 0; }
     printf("################ ATCP 链路鲁棒性测试 ################\n");
     scenario_clean();
     scenario_blackout();
+    scenario_slow_reader();
+    scenario_session_isolation();
+    scenario_foreign_version();
+    scenario_profiles();
+    scenario_partial_duplex();
+    scenario_custom_config();
+    scenario_lost_final_confirmation();
     scenario_blackout_asym();
     scenario_awgn();
     scenario_multipath();

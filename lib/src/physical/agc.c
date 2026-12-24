@@ -12,7 +12,7 @@ void atcp_agc_init(atcp_agc_t *agc, float target_amplitude)
     agc->peak_level       = 0.0f;
 }
 
-atcp_status_t atcp_agc_process(atcp_agc_t *agc, float *samples, int n)
+static atcp_status_t agc_update(atcp_agc_t *agc, const float *samples, float *out, int n)
 {
     if (!agc || !samples || n <= 0)
         return ATCP_ERR_INVALID_PARAM;
@@ -37,9 +37,19 @@ atcp_status_t atcp_agc_process(atcp_agc_t *agc, float *samples, int n)
         agc->current_gain += 0.01f * (gain - agc->current_gain);
 
         /* 应用增益 */
-        samples[i] *= agc->current_gain;
+        if (out) out[i] = samples[i] * agc->current_gain;
     }
     return ATCP_OK;
+}
+
+atcp_status_t atcp_agc_process(atcp_agc_t *agc, float *samples, int n)
+{
+    return agc_update(agc, samples, samples, n);
+}
+
+void atcp_agc_track(atcp_agc_t *agc, const float *samples, int n)
+{
+    agc_update(agc, samples, NULL, n);
 }
 
 float atcp_agc_get_gain(const atcp_agc_t *agc)

@@ -1,183 +1,276 @@
 /*
- * FileTransfer.cs - 文件发送模拟：应用层文件传输协议（承载于 ATCP 可靠有序字节流之上）
- *
- * 线路格式（大端）：
- *   magic[4]="AFT1" | fileLen(4) | nameLen(2) | sha256[32] | name(nameLen) | payload(fileLen)
- *
- * 发送端(FileTxState) 将 [头部 + 文件字节] 拼为一条字节流, 分块经 atcp_send 送出；
- * 接收端(FileRxState) 累积交付字节, 解析头部后收满 fileLen 字节, 计算 SHA-256 与头部比对,
- * 得出“完整性是否一致”。收发两端各自独立, 支持双向互传。
+ * AFT1 大端字节流，magic[4] | fileLen[4] | nameLen[2] | sha256[32] | UTF-8 名称 | 净荷。
+ * 发送前分块读取摘要。接收端边写临时文件边计算摘要，验证完成后才公布文件名。
  */
 
-using System;
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace SimCommon;
 
-/// <summary>文件传输遥测快照（单个角色视角：本端发送进度 + 本端接收进度/结果）。</summary>
 public readonly record struct FileTransferSnapshot(
     bool TxActive, string TxName, long TxTotal, long TxSent,
     bool RxActive, string RxName, long RxTotal, long RxReceived,
-    bool RxComplete, bool RxVerified, string RxSavedPath, int RxCompletedCount);
-
-/// <summary>发送端文件流：将头部+文件拼为字节流并按块产出。</summary>
-public sealed class FileTxState
+    bool RxComplete, bool RxVerified, string RxSavedPath, int RxCompletedCount)
 {
-    private byte[] _stream = Array.Empty<byte>();
-    private int _pos;
+    public int Queued { get; init; }
+    public bool Hashing { get; init; }
+}
 
+public enum FileQueueResult { Queued, Full, InvalidName, TooLarge, Unavailable, NotRunning }
+
+internal static class FileFrame
+{
+    internal const int FixedBytes = 42;
+    internal const int MaxNameBytes = 1024;
+    internal const int MemoryLimit = 16 * 1024 * 1024;
+    internal static readonly UTF8Encoding Utf8 = new(false, true);
+
+    internal static bool ValidName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > MaxNameBytes) return false;
+        try { return Utf8.GetByteCount(name) <= MaxNameBytes; }
+        catch (EncoderFallbackException) { return false; }
+    }
+}
+
+public sealed class FileTxState : IDisposable
+{
+    private Stream? _source;
+    private byte[] _header = [];
+    private int _headerPos;
+    private IncrementalHash? _hash;
+    private byte[]? _scratch;
     public string Name { get; private set; } = "";
     public long FileLength { get; private set; }
-    public bool Active => _pos < _stream.Length;
-    /// <summary>已送出的文件“净荷”字节数（不含头部），用于进度显示。</summary>
-    public long PayloadSent => Math.Max(0, Math.Min(FileLength, _pos - HeaderLen));
-    public int HeaderLen { get; private set; }
+    public bool Active => _source != null;
+    public bool Hashing => _hash != null;
+    public long PayloadSent { get; private set; }
+    public int HeaderLen => _header.Length;
+
+    internal void ClearCurrent()
+    {
+        _source?.Dispose();
+        _source = null;
+        _hash?.Dispose();
+        _hash = null;
+        _header = [];
+        _headerPos = 0;
+        FileLength = PayloadSent = 0;
+        Name = "";
+    }
 
     public void Begin(string name, byte[] fileBytes)
     {
-        var nameB = Encoding.UTF8.GetBytes(name);
-        byte[] sha = SHA256.HashData(fileBytes);
-        HeaderLen = 42 + nameB.Length;             // magic4+len4+namelen2 + sha32 + name
-        _stream = new byte[HeaderLen + fileBytes.Length];
-        _stream[0] = (byte)'A'; _stream[1] = (byte)'F'; _stream[2] = (byte)'T'; _stream[3] = (byte)'1';
-        WriteU32(_stream, 4, (uint)fileBytes.Length);
-        WriteU16(_stream, 8, (ushort)nameB.Length);
-        Array.Copy(sha, 0, _stream, 10, 32);
-        Array.Copy(nameB, 0, _stream, 42, nameB.Length);
-        Array.Copy(fileBytes, 0, _stream, HeaderLen, fileBytes.Length);
-        _pos = 0;
-        Name = name;
-        FileLength = fileBytes.Length;
+        ArgumentNullException.ThrowIfNull(fileBytes);
+        Begin(name, new MemoryStream(fileBytes, writable: false));
+        while (Hashing) HashStep();
     }
 
-    /// <summary>取下一块（推进内部位置）；返回 null 表示已全部取完。</summary>
+    internal void Begin(string name, Stream source)
+    {
+        ClearCurrent();
+        _source = source;
+        try
+        {
+            if (!FileFrame.ValidName(name)) throw new ArgumentException("文件名无效", nameof(name));
+            if (!source.CanSeek || source.Length > uint.MaxValue)
+                throw new InvalidDataException("AFT1 需要可定位且长度不超过 4294967295 字节的文件");
+            Name = name;
+            FileLength = source.Length;
+            int n = FileFrame.Utf8.GetByteCount(name);
+            _header = new byte[FileFrame.FixedBytes + n];
+            "AFT1"u8.CopyTo(_header);
+            BinaryPrimitives.WriteUInt32BigEndian(_header.AsSpan(4), (uint)FileLength);
+            BinaryPrimitives.WriteUInt16BigEndian(_header.AsSpan(8), (ushort)n);
+            FileFrame.Utf8.GetBytes(name, _header.AsSpan(FileFrame.FixedBytes));
+            source.Position = 0;
+            _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        }
+        catch { ClearCurrent(); throw; }
+    }
+
+    // 限制每次 tick 的读盘量，避免大文件预计算占住协议线程。
+    internal void HashStep()
+    {
+        if (_hash == null || _source == null) return;
+        _scratch ??= new byte[65536];
+        int n = (int)Math.Min(FileLength - _source.Position, _scratch.Length);
+        _source.ReadExactly(_scratch, 0, n);
+        _hash.AppendData(_scratch, 0, n);
+        if (_source.Position < FileLength) return;
+        _hash.GetHashAndReset(_header.AsSpan(10, 32));
+        _hash.Dispose();
+        _hash = null;
+        _source.Position = 0;
+    }
+
+    internal int ReadChunk(Span<byte> output)
+    {
+        if (_source == null || Hashing) return 0;
+        int prefix = Math.Min(output.Length, _header.Length - _headerPos);
+        _header.AsSpan(_headerPos, prefix).CopyTo(output);
+        _headerPos += prefix;
+        int n = (int)Math.Min(output.Length - prefix, FileLength - PayloadSent);
+        _source.ReadExactly(output.Slice(prefix, n));
+        PayloadSent += n;
+        if (_headerPos == _header.Length && PayloadSent == FileLength)
+        {
+            _source.Dispose();
+            _source = null;
+        }
+        return prefix + n;
+    }
+
     public byte[]? NextChunk(int maxChunk)
     {
-        if (_pos >= _stream.Length) return null;
-        int n = Math.Min(maxChunk, _stream.Length - _pos);
-        var c = new byte[n];
-        Array.Copy(_stream, _pos, c, 0, n);
-        _pos += n;
-        return c;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunk);
+        if (!Active) return null;
+        var chunk = new byte[(int)Math.Min(maxChunk, HeaderLen - _headerPos + FileLength - PayloadSent)];
+        ReadChunk(chunk);
+        return chunk;
     }
 
-    private static void WriteU32(byte[] b, int o, uint v)
-    { b[o] = (byte)(v >> 24); b[o + 1] = (byte)(v >> 16); b[o + 2] = (byte)(v >> 8); b[o + 3] = (byte)v; }
-    private static void WriteU16(byte[] b, int o, ushort v)
-    { b[o] = (byte)(v >> 8); b[o + 1] = (byte)v; }
+    public void Dispose() => ClearCurrent();
 }
 
-/// <summary>接收端文件重组：累积字节流、解析头部、收满后 SHA-256 校验。
-/// 支持连续多次传输：完成后从缓冲区消费本次字节, 自动准备接收下一个文件。</summary>
-public sealed class FileRxState
+public sealed class FileRxState : IDisposable
 {
-    private byte[] _buf = new byte[8192];
-    private int _len;
-    private bool _headerParsed;
-    private long _fileLen;
-    private int _nameLen;
-    private int _headerTotal;
-    private byte[] _sha = Array.Empty<byte>();
+    private readonly byte[] _header = new byte[FileFrame.FixedBytes + FileFrame.MaxNameBytes];
+    private int _used;
+    private int _required = 10;
+    private Stream? _sink;
+    private IncrementalHash? _hash;
+    private string? _tempPath;
+    internal string? SaveDirectory { get; set; }
+    internal event Action? FileCompleted;
 
-    /// <summary>当前是否有一个正在接收中的传输(头部已解析、尚未收满)。</summary>
-    public bool Active { get; private set; }
-    /// <summary>最近一次传输是否已完成(持续至下一个传输开始)。</summary>
+    public bool Active => _used != 0;
     public bool Complete { get; private set; }
     public bool Verified { get; private set; }
     public string Name { get; private set; } = "";
     public long FileLength { get; private set; }
     public long Received { get; private set; }
-    /// <summary>最近完成的净荷(校验完成后有效)。</summary>
-    public byte[]? Payload { get; private set; }
-    /// <summary>已完成的传输个数(递增; 用于上层对每个文件只保存/计数一次)。</summary>
+    public byte[]? Payload { get; private set; }  // 仅供独立的有界内存模式
     public int CompletedCount { get; private set; }
 
     public void Reset()
     {
-        _len = 0; _headerParsed = false; _fileLen = 0; _nameLen = 0; _headerTotal = 0;
-        _sha = Array.Empty<byte>(); Active = false; Complete = false; Verified = false;
-        Name = ""; FileLength = 0; Received = 0; Payload = null; CompletedCount = 0;
+        ClearCurrent();
+        CompletedCount = 0;
     }
 
-    /// <summary>输入本次交付的字节，推进解析与重组(可处理连续多文件)。</summary>
-    public void Feed(byte[] data, int n)
+    private void CloseOutput()
     {
-        if (n <= 0) return;
-        EnsureCapacity(_len + n);
-        Array.Copy(data, 0, _buf, _len, n);
-        _len += n;
-        Process();
-    }
-
-    private void Process()
-    {
-        // 循环：可能缓冲区内已含多个完整文件(发送方背靠背发送时)
-        while (true)
+        try { _sink?.Dispose(); }
+        finally
         {
-            if (!_headerParsed)
+            _sink = null;
+            _hash?.Dispose();
+            _hash = null;
+            if (_tempPath != null)
             {
-                if (_len < 10) { Received = 0; return; }
-                if (_buf[0] != 'A' || _buf[1] != 'F' || _buf[2] != 'T' || _buf[3] != '1')
-                    return; // 头部未对齐(可靠流不应发生); 等待更多字节
-                _fileLen = ReadU32(_buf, 4);
-                _nameLen = ReadU16(_buf, 8);
-                _headerTotal = 42 + _nameLen;
-                if (_len < _headerTotal) return;
-                _sha = new byte[32];
-                Array.Copy(_buf, 10, _sha, 0, 32);
-                Name = Encoding.UTF8.GetString(_buf, 42, _nameLen);
-                FileLength = _fileLen;
-                Received = 0;
-                _headerParsed = true;
-                Active = true;
-                Complete = false;   // 新传输开始, 清除上次完成标志
-                Verified = false;
+                File.Delete(_tempPath);
+                _tempPath = null;
             }
-
-            long avail = _len - _headerTotal;
-            if (avail < _fileLen)
-            {
-                Received = Math.Max(0, avail);
-                return; // 需更多字节
-            }
-
-            // 收满: 校验 + 交付
-            var payload = new byte[_fileLen];
-            Array.Copy(_buf, _headerTotal, payload, 0, (int)_fileLen);
-            Verified = BytesEqual(SHA256.HashData(payload), _sha);
-            Payload = payload;
-            Received = _fileLen;
-            Complete = true;
-            Active = false;
-            CompletedCount++;
-
-            // 从缓冲区消费本次文件字节, 保留尾部(可能是下一文件的开头)
-            int consumed = _headerTotal + (int)_fileLen;
-            int rest = _len - consumed;
-            if (rest > 0) Array.Copy(_buf, consumed, _buf, 0, rest);
-            _len = rest;
-            _headerParsed = false;
-            // 继续循环: 若尾部已含下一个完整文件则直接处理; 否则下次 Feed 再推进
-            if (_len == 0) return;
         }
     }
 
-    private void EnsureCapacity(int need)
+    internal void ClearCurrent()
     {
-        if (need <= _buf.Length) return;
-        int cap = _buf.Length;
-        while (cap < need) cap *= 2;
-        Array.Resize(ref _buf, cap);
+        _used = 0;
+        _required = 10;
+        Complete = Verified = false;
+        Name = "";
+        FileLength = Received = 0;
+        Payload = null;
+        CloseOutput();
     }
 
-    private static uint ReadU32(byte[] b, int o)
-        => ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) | ((uint)b[o + 2] << 8) | b[o + 3];
-    private static ushort ReadU16(byte[] b, int o) => (ushort)((b[o] << 8) | b[o + 1]);
-    private static bool BytesEqual(byte[] a, byte[] b)
+    private void StartOutput()
     {
-        if (a.Length != b.Length) return false;
-        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
-        return true;
+        Name = FileFrame.Utf8.GetString(_header, FileFrame.FixedBytes, _used - FileFrame.FixedBytes);
+        if (!FileFrame.ValidName(Name)) throw new InvalidDataException("AFT1 文件名无效");
+        _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        if (SaveDirectory == null) _sink = new MemoryStream();
+        else
+        {
+            Directory.CreateDirectory(SaveDirectory);
+            string temp = Path.Combine(SaveDirectory, $".aft-{Guid.NewGuid():N}.part");
+            _sink = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536);
+            _tempPath = temp;
+        }
     }
+
+    // 在接收目录内改名，保留同名旧文件。临时文件未提交时由 CloseOutput 清理。
+    internal string Commit(string fileName)
+    {
+        if (!Verified || _tempPath == null || fileName != Path.GetFileName(fileName))
+            throw new InvalidOperationException("接收文件尚未校验或目标名称无效");
+        string path = Path.Combine(Path.GetDirectoryName(_tempPath)!, fileName);
+        if (File.Exists(path))
+            path = Path.Combine(Path.GetDirectoryName(path)!,
+                $"{Path.GetFileNameWithoutExtension(path)}-{Guid.NewGuid():N}{Path.GetExtension(path)}");
+        File.Move(_tempPath, path);
+        _tempPath = null;
+        return path;
+    }
+
+    private void Finish()
+    {
+        Verified = _hash!.GetHashAndReset().AsSpan().SequenceEqual(_header.AsSpan(10, 32));
+        Payload = Verified && _sink is MemoryStream m ? m.ToArray() : null;
+        _sink!.Dispose();
+        _sink = null;
+        _used = 0;
+        _required = 10;
+        Complete = true;
+        CompletedCount++;
+        try { FileCompleted?.Invoke(); }
+        finally { CloseOutput(); }
+    }
+
+    public void Feed(byte[] data, int n)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        ReadOnlySpan<byte> input = data.AsSpan(0, n);
+        try
+        {
+            while (!input.IsEmpty)
+            {
+                if (_sink == null)
+                {
+                    if (_used == 0) ClearCurrent();
+                    int take = Math.Min(_required - _used, input.Length);
+                    input[..take].CopyTo(_header.AsSpan(_used));
+                    _used += take;
+                    input = input[take..];
+                    if (_used < _required) return;
+                    if (_required == 10)
+                    {
+                        FileLength = BinaryPrimitives.ReadUInt32BigEndian(_header.AsSpan(4));
+                        int nameBytes = BinaryPrimitives.ReadUInt16BigEndian(_header.AsSpan(8));
+                        if (!_header.AsSpan(0, 4).SequenceEqual("AFT1"u8) ||
+                            nameBytes is < 1 or > FileFrame.MaxNameBytes ||
+                            (SaveDirectory == null && FileLength > FileFrame.MemoryLimit))
+                            throw new InvalidDataException("AFT1 文件头或长度无效");
+                        _required = FileFrame.FixedBytes + nameBytes;
+                        continue;
+                    }
+                    StartOutput();
+                }
+
+                int count = (int)Math.Min(input.Length, FileLength - Received);
+                _sink!.Write(input[..count]);
+                _hash!.AppendData(input[..count]);
+                input = input[count..];
+                Received += count;
+                if (Received == FileLength) Finish();
+            }
+        }
+        catch { ClearCurrent(); throw; }
+    }
+
+    public void Dispose() => ClearCurrent();
 }

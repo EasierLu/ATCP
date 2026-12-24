@@ -34,17 +34,18 @@ int main(void)
 
     /* Test: Modulate/demodulate roundtrip for each QAM order */
     {
-        int orders[] = {4, 16, 64, 256};
+        int orders[] = {4, 16, 64, 256, 512, 1024, 2048, 4096};
         int oi;
-        for (oi = 0; oi < 4; oi++) {
+        for (oi = 0; oi < ATCP_QAM_ORDERS; oi++) {
             int order = orders[oi];
             int bps = atcp_qam_bits_per_symbol(order);
             int n_patterns = 1 << bps;
             printf("--- QAM-%d roundtrip (%d patterns, %d bits/sym) ---\n",
                    order, n_patterns, bps);
 
-            uint8_t bits_in[8];   /* max 8 bits for QAM-256 */
-            uint8_t bits_out[8];
+            uint8_t bits_in[12], bits_out[12];
+            double power = 0.0;
+            TEST_ASSERT(atcp_qam_code(order) == oi && atcp_qam_order(oi) == order, "wire order");
             atcp_complex_t sym;
             int n_sym, n_bits_out;
             int p;
@@ -60,11 +61,17 @@ int main(void)
                 TEST_ASSERT(s2 == ATCP_OK, "QAM demodulate should succeed");
                 TEST_ASSERT(n_bits_out == bps, "Should output correct number of bits");
 
+                power += sym.re * sym.re + sym.im * sym.im;
                 int j;
                 for (j = 0; j < bps; j++) {
                     TEST_ASSERT(bits_in[j] == bits_out[j], "Bit mismatch in roundtrip");
                 }
             }
+            TEST_ASSERT(fabs(power / n_patterns - 1.0) < 1e-6, "unit energy");
+            sym.re = -1e20f;
+            sym.im = 1e20f;
+            TEST_ASSERT(atcp_qam_demodulate(&sym, 1, order, bits_out, &n_bits_out) == ATCP_OK &&
+                        bits_out[0] == 0 && bits_out[(bps + 1) / 2] == 1, "outer points clamp");
         }
     }
 
@@ -100,7 +107,12 @@ int main(void)
         TEST_ASSERT(s1 != ATCP_OK, "order=3 should return error");
 
         atcp_status_t s2 = atcp_qam_modulate(bits, 2, 512, &sym, &n_sym);
-        TEST_ASSERT(s2 != ATCP_OK, "order=512 should return error");
+        TEST_ASSERT(s2 != ATCP_OK, "512-QAM needs nine bits");
+        TEST_ASSERT(atcp_qam_modulate(bits, -2, 4, &sym, &n_sym) == ATCP_ERR_INVALID_PARAM, "negative bits");
+        TEST_ASSERT(atcp_qam_demodulate(&sym, -1, 4, bits, &n_sym) == ATCP_ERR_INVALID_PARAM, "negative count");
+        sym.re = NAN;
+        sym.im = 0;
+        TEST_ASSERT(atcp_qam_demodulate(&sym, 1, 4, bits, &n_sym) == ATCP_ERR_INVALID_PARAM, "nonfinite");
     }
 
     TEST_SUMMARY();

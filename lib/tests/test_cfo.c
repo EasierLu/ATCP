@@ -94,6 +94,9 @@ int main(void)
         make_cfo_symbol(buf, CP, NFFT, 0.0f);
         TEST_ASSERT(atcp_cfo_estimate_frac(buf, 0, NFFT) == 0.0f, "cp_len=0");
         TEST_ASSERT(atcp_cfo_estimate_frac(buf, CP, 0) == 0.0f, "n_fft=0");
+        float one_cp[] = { 1.0f, 0.0f, 1.0f, 100.0f };
+        TEST_ASSERT(atcp_cfo_estimate_frac(one_cp, 1, 2) == 0.0f,
+                    "fractional estimate must ignore the next symbol");
     }
 
     /* Test 5: 整数 CFO：rx1[j]=tx[j-d_true] 时相关峰在 d=d_true

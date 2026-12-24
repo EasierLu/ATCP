@@ -29,9 +29,11 @@ atcp_status_t atcp_diff_encode_interleaved(const float *signal, int n, float *in
     if (!signal || !interleaved_out || n <= 0)
         return ATCP_ERR_INVALID_PARAM;
 
-    for (int i = 0; i < n; i++) {
-        interleaved_out[2 * i]     =  signal[i];   /* L */
-        interleaved_out[2 * i + 1] = -signal[i];   /* R */
+    /* 倒序展开，支持 signal 与 interleaved_out 指向同一块 2*n 空间。 */
+    for (int i = n - 1; i >= 0; i--) {
+        float x = signal[i];
+        interleaved_out[2 * i]     =  x;   /* L */
+        interleaved_out[2 * i + 1] = -x;   /* R */
     }
     return ATCP_OK;
 }

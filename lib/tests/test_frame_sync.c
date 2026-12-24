@@ -29,8 +29,16 @@ static float rand_float(unsigned int *seed)
     return ((float)(*seed & 0x7FFFFFFFu) / (float)0x7FFFFFFFu) * 2.0f - 1.0f;
 }
 
+static int passes, failures;
+static float storage[2 * ATCP_OFDM_MAX_SAMPLES];
+
+static atcp_status_t init_sync(atcp_frame_sync_t *sync, const atcp_config_t *cfg)
+{
+    return atcp_frame_sync_init(sync, cfg, storage, 2 * (size_t)atcp_ofdm_symbol_samples(cfg));
+}
+
 /* 在指定偏移处注入训练符号并检测 */
-static void test_sync_atcp_offset(int inject_offset, int *passes, int *failures)
+static void test_sync_atcp_offset(int inject_offset)
 {
     atcp_config_t cfg = atcp_config_default();
     int symbol_len = cfg.n_fft + cfg.cp_len;   /* 单个训练符号时域长度 */
@@ -65,10 +73,15 @@ static void test_sync_atcp_offset(int inject_offset, int *passes, int *failures)
     /* 帧同步检测 */
     atcp_frame_sync_t sync;
     memset(&sync, 0, sizeof(sync));
-    s = atcp_frame_sync_init(&sync, &cfg);
+    TEST_ASSERT(atcp_frame_sync_init(&sync, &cfg, storage, 2 * (size_t)symbol_len - 1) ==
+                ATCP_ERR_INVALID_PARAM, "reject short storage");
+    TEST_ASSERT(atcp_frame_sync_init(&sync, &cfg, NULL, 2 * (size_t)symbol_len) ==
+                ATCP_ERR_INVALID_PARAM, "reject null storage");
+    s = init_sync(&sync, &cfg);
     TEST_ASSERT(s == ATCP_OK, "frame_sync_init should succeed");
 
     s = atcp_frame_sync_feed_batch(&sync, signal, total_len);
+    TEST_ASSERT(s == ATCP_OK, "batch feed should succeed");
 
     TEST_ASSERT(atcp_frame_sync_detected(&sync), "frame should be detected");
 
@@ -80,24 +93,21 @@ static void test_sync_atcp_offset(int inject_offset, int *passes, int *failures)
             diff, inject_offset, detected_offset);
     TEST_ASSERT(diff < 10, msg);
 
-    atcp_frame_sync_free(&sync);
     free(signal);
 }
 
 int main(void)
 {
-    int passes = 0, failures = 0;
-
     /* Test 1: 基本检测 - 偏移1000处注入训练符号 */
     printf("--- Test 1: Basic frame sync detection at offset 1000 ---\n");
-    test_sync_atcp_offset(1000, &passes, &failures);
+    test_sync_atcp_offset(1000);
 
     /* Test 2: 不同偏移 */
     printf("--- Test 2: Frame sync at offset 500 ---\n");
-    test_sync_atcp_offset(500, &passes, &failures);
+    test_sync_atcp_offset(500);
 
     printf("--- Test 2b: Frame sync at offset 2000 ---\n");
-    test_sync_atcp_offset(2000, &passes, &failures);
+    test_sync_atcp_offset(2000);
 
     /* Test 3: 无训练符号 - 不应检测到帧 */
     printf("--- Test 3: No training symbols (noise only) ---\n");
@@ -105,7 +115,7 @@ int main(void)
         atcp_config_t cfg = atcp_config_default();
         atcp_frame_sync_t sync;
         memset(&sync, 0, sizeof(sync));
-        atcp_status_t s = atcp_frame_sync_init(&sync, &cfg);
+        atcp_status_t s = init_sync(&sync, &cfg);
         TEST_ASSERT(s == ATCP_OK, "frame_sync_init should succeed");
 
         /* 全噪声信号 */
@@ -118,14 +128,12 @@ int main(void)
 
         TEST_ASSERT(!atcp_frame_sync_detected(&sync), "no false positive on noise");
 
-        atcp_frame_sync_free(&sync);
     }
 
     /* Test 4: 重置后重新检测 */
     printf("--- Test 4: Reset and re-detect ---\n");
     {
         atcp_config_t cfg = atcp_config_default();
-        int symbol_len = cfg.n_fft + cfg.cp_len;
         int n_train = cfg.n_train;
 
         float train_time[1024];
@@ -144,7 +152,7 @@ int main(void)
 
         atcp_frame_sync_t sync;
         memset(&sync, 0, sizeof(sync));
-        atcp_frame_sync_init(&sync, &cfg);
+        init_sync(&sync, &cfg);
         atcp_frame_sync_feed_batch(&sync, sig1, total1);
         TEST_ASSERT(atcp_frame_sync_detected(&sync), "first detection should succeed");
 
@@ -164,10 +172,35 @@ int main(void)
         atcp_frame_sync_feed_batch(&sync, sig2, total2);
         TEST_ASSERT(atcp_frame_sync_detected(&sync), "re-detection after reset should succeed");
 
-        atcp_frame_sync_free(&sync);
         free(sig1);
         free(sig2);
     }
 
+    {
+        atcp_config_t cfg = atcp_config_default();
+        atcp_frame_sync_t sync;
+        TEST_ASSERT(init_sync(&sync, &cfg) == ATCP_OK, "sync init");
+        for (int i = 0; i < 8192; i++) atcp_frame_sync_feed(&sync, 0.0001f);
+        TEST_ASSERT(!sync.detected, "DC must not trigger frame sync");
+        for (int i = 0; i < 8192; i++)
+            atcp_frame_sync_feed(&sync, 0.1f * sinf(6.2831853f * 1000.0f * i / 44100.0f));
+        TEST_ASSERT(!sync.detected, "single tone must not trigger frame sync");
+        for (int i = 0; i < sync.train_len; i++)
+            atcp_frame_sync_feed(&sync, -0.01f * sync.train_time[i]);
+        TEST_ASSERT(sync.detected && sync.frame_offset == 16384, "weak inverted training after a tone");
+        TEST_ASSERT(atcp_frame_sync_trim(&sync) == 0, "detected frame keeps its offset");
+        atcp_frame_sync_reset(&sync);
+        int removed = 0;
+        for (int i = 0; i < 8192; i++) {
+            atcp_frame_sync_feed(&sync, 0);
+            removed += atcp_frame_sync_trim(&sync);
+        }
+        TEST_ASSERT(removed == 8192 - sync.train_len, "only one search window retained");
+        for (int i = 0; i < sync.train_len; i++) {
+            atcp_frame_sync_feed(&sync, sync.train_time[i]);
+            removed += atcp_frame_sync_trim(&sync);
+        }
+        TEST_ASSERT(sync.detected && removed + sync.frame_offset == 8192, "offset preserved across trim");
+    }
     TEST_SUMMARY();
 }

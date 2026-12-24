@@ -2,10 +2,22 @@
 #define ATCP_QAM_H
 #include "../../include/atcp/types.h"
 
-/* 初始化 QAM 星座查找表（应在 atcp_create 时调用一次） */
-void atcp_qam_init_tables(void);
+/* 线上的阶数代码按表索引固定。奇数位采用矩形星座，I 轴多一位。 */
+#define ATCP_QAM_ORDERS 8
+typedef struct {
+    int order;
+    int bits;
+    int i_levels;
+    int q_levels;
+    float norm;
+} atcp_qam_profile_t;
 
-/* 返回每符号比特数：4->2, 16->4, 64->6, 256->8 */
+const atcp_qam_profile_t *atcp_qam_profile(int order);
+int atcp_qam_code(int order);
+int atcp_qam_order(int code);
+atcp_complex_t atcp_qam_map(const atcp_qam_profile_t *p, unsigned label);
+unsigned atcp_qam_slice(const atcp_qam_profile_t *p, atcp_complex_t symbol);
+
 int atcp_qam_bits_per_symbol(int order);
 
 /* QAM调制：bits -> 复数符号（Gray码映射，归一化功率=1）

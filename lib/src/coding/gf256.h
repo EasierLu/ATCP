@@ -19,6 +19,9 @@ void gf256_poly_mul(const uint8_t *a, int a_len, const uint8_t *b, int b_len,
 /* 多项式求值: poly(x) */
 uint8_t gf256_poly_eval(const uint8_t *poly, int poly_len, uint8_t x);
 
+/* 长度 255 的 RS 码字在 α^0 到 α^(nsym-1) 处的值，1 <= nsym <= 254。 */
+void gf256_rs_syndromes(const uint8_t *codeword, int nsym, uint8_t *synd);
+
 /* 多项式除法/取模 */
 void gf256_poly_divmod(const uint8_t *dividend, int div_len,
                        const uint8_t *divisor, int dvs_len,

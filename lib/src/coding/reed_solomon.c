@@ -1,10 +1,16 @@
 #include "reed_solomon.h"
 #include "gf256.h"
 #include <string.h>
+#include <limits.h>
+
+static int rs_valid(const atcp_rs_t *rs)
+{
+    return rs && rs->nsym > 0 && rs->nsym < 254 && rs->gen_poly_len == rs->nsym + 1;
+}
 
 atcp_status_t atcp_rs_init(atcp_rs_t *rs, int nsym)
 {
-    if (!rs || nsym < 1 || nsym > 254)
+    if (!rs || nsym < 1 || nsym >= 254)
         return ATCP_ERR_INVALID_PARAM;
 
     gf256_init();
@@ -33,7 +39,7 @@ atcp_status_t atcp_rs_init(atcp_rs_t *rs, int nsym)
 atcp_status_t atcp_rs_encode(const atcp_rs_t *rs, const uint8_t *data, int data_len,
                          uint8_t *output)
 {
-    if (!rs || !data || !output)
+    if (!rs_valid(rs) || !data || !output)
         return ATCP_ERR_INVALID_PARAM;
 
     int max_data = 255 - rs->nsym;
@@ -41,7 +47,7 @@ atcp_status_t atcp_rs_encode(const atcp_rs_t *rs, const uint8_t *data, int data_
         return ATCP_ERR_INVALID_PARAM;
 
     /* 构造消息多项式: [length_byte | data | trailing_zeros | nsym个0用于除法] */
-    uint8_t msg[512];
+    uint8_t msg[255];
     int msg_len = 255; /* max_data + nsym */
     memset(msg, 0, sizeof(msg));
 
@@ -65,14 +71,6 @@ atcp_status_t atcp_rs_encode(const atcp_rs_t *rs, const uint8_t *data, int data_
 }
 
 /* ---------- 解码辅助函数 ---------- */
-
-/* 计算 syndromes: S_i = r(α^i), i=0..nsym-1 */
-static void calc_syndromes(const uint8_t *codeword, int nsym, uint8_t *synd)
-{
-    for (int i = 0; i < nsym; i++) {
-        synd[i] = gf256_poly_eval(codeword, 255, gf256_pow(2, i));
-    }
-}
 
 /* Berlekamp-Massey 算法求错误定位多项式 σ(x) */
 static int berlekamp_massey(const uint8_t *synd, int nsym,
@@ -140,7 +138,7 @@ static int berlekamp_massey(const uint8_t *synd, int nsym,
 
 /* Chien搜索: 找σ(x)的根，返回错误位置 */
 static int chien_search(const uint8_t *sigma, int sigma_len,
-                        int *err_pos, int max_errors)
+                        uint8_t *err_pos, int max_errors)
 {
     int count = 0;
     for (int i = 0; i < 255; i++) {
@@ -148,7 +146,7 @@ static int chien_search(const uint8_t *sigma, int sigma_len,
         uint8_t x = gf256_pow(2, 255 - i);
         uint8_t val = gf256_poly_eval(sigma, sigma_len, x);
         if (val == 0) {
-            err_pos[count++] = i;
+            err_pos[count++] = (uint8_t)i;
             if (count >= max_errors) break;
         }
     }
@@ -202,26 +200,34 @@ static uint8_t forney_error_value(const uint8_t *synd, int nsym,
 }
 
 atcp_status_t atcp_rs_decode(const atcp_rs_t *rs, const uint8_t *codeword,
-                         uint8_t *output, int *output_len)
+                              uint8_t *output, int *output_len)
 {
-    if (!rs || !codeword || !output || !output_len)
+    return atcp_rs_decode_short(rs, codeword, 255, output, output_len);
+}
+
+atcp_status_t atcp_rs_decode_short(const atcp_rs_t *rs, const uint8_t *input, int wire_len,
+                                   uint8_t *output, int *output_len)
+{
+    if (!rs_valid(rs) || !input || !output || !output_len || wire_len > 255 ||
+        wire_len <= rs->nsym + 1)
         return ATCP_ERR_INVALID_PARAM;
 
     int nsym = rs->nsym;
-    int max_data = 255 - nsym;
+    int keep = wire_len - nsym;
+    uint8_t corrected[255];
+    memcpy(corrected, input, (size_t)keep);
+    if (wire_len < 255) memset(corrected + keep, 0, (size_t)(255 - wire_len));
+    memcpy(corrected + 255 - nsym, input + keep, (size_t)nsym);
 
     /* 计算 syndromes */
     uint8_t synd[256];
-    calc_syndromes(codeword, nsym, synd);
+    gf256_rs_syndromes(corrected, nsym, synd);
 
     /* 检查是否全零（无错误） */
     int has_error = 0;
     for (int i = 0; i < nsym; i++) {
         if (synd[i] != 0) { has_error = 1; break; }
     }
-
-    uint8_t corrected[255];
-    memcpy(corrected, codeword, 255);
 
     if (has_error) {
         /* Berlekamp-Massey */
@@ -233,7 +239,7 @@ atcp_status_t atcp_rs_decode(const atcp_rs_t *rs, const uint8_t *codeword,
             return ATCP_ERR_RS_DECODE_FAIL;
 
         /* Chien搜索 */
-        int err_pos[256];
+        uint8_t err_pos[127]; /* 可纠位置至多 nsym / 2，位置本身只需 1 字节。 */
         int found = chien_search(sigma, sigma_len, err_pos, num_errors);
 
         if (found != num_errors)
@@ -246,16 +252,15 @@ atcp_status_t atcp_rs_decode(const atcp_rs_t *rs, const uint8_t *codeword,
         }
 
         /* 验证纠正后的码字 */
-        uint8_t check[256];
-        calc_syndromes(corrected, nsym, check);
+        gf256_rs_syndromes(corrected, nsym, synd);
         for (int i = 0; i < nsym; i++) {
-            if (check[i] != 0) return ATCP_ERR_RS_DECODE_FAIL;
+            if (synd[i] != 0) return ATCP_ERR_RS_DECODE_FAIL;
         }
     }
 
     /* 提取数据部分：第0字节是长度前缀 */
     int original_len = corrected[0];
-    if (original_len < 1 || original_len > max_data - 1)
+    if (original_len < 1 || original_len >= keep)
         return ATCP_ERR_RS_DECODE_FAIL;
 
     memcpy(output, corrected + 1, (size_t)original_len);
@@ -267,10 +272,11 @@ atcp_status_t atcp_rs_decode(const atcp_rs_t *rs, const uint8_t *codeword,
 atcp_status_t atcp_rs_encode_blocks(const atcp_rs_t *rs, const uint8_t *data, int data_len,
                                 uint8_t *output, int *output_len)
 {
-    if (!rs || !data || !output || !output_len)
+    if (!rs_valid(rs) || !data || !output || !output_len || data_len < 1)
         return ATCP_ERR_INVALID_PARAM;
 
     int block_data = 255 - rs->nsym - 1; /* -1 for length prefix byte */
+    if ((data_len - 1) / block_data + 1 > INT_MAX / 255) return ATCP_ERR_BUFFER_FULL;
     int total_out = 0;
     int offset = 0;
 
@@ -292,13 +298,12 @@ atcp_status_t atcp_rs_encode_blocks(const atcp_rs_t *rs, const uint8_t *data, in
 atcp_status_t atcp_rs_decode_blocks(const atcp_rs_t *rs, const uint8_t *coded, int coded_len,
                                 uint8_t *output, int *output_len)
 {
-    if (!rs || !coded || !output || !output_len)
+    if (!rs_valid(rs) || !coded || !output || !output_len || coded_len < 1)
         return ATCP_ERR_INVALID_PARAM;
 
     if (coded_len % 255 != 0)
         return ATCP_ERR_INVALID_PARAM;
 
-    int block_data = 255 - rs->nsym;
     int num_blocks = coded_len / 255;
     int total_out = 0;
 
@@ -310,5 +315,20 @@ atcp_status_t atcp_rs_decode_blocks(const atcp_rs_t *rs, const uint8_t *coded, i
     }
 
     *output_len = total_out;
+    return ATCP_OK;
+}
+
+atcp_status_t atcp_rs_encode_short(const atcp_rs_t *rs, const uint8_t *data, int len,
+                                   uint8_t *output, int wire_len)
+{
+    if (!rs_valid(rs) || !output || wire_len > 255 || wire_len <= rs->nsym + 1 ||
+        len > wire_len - rs->nsym - 1) return ATCP_ERR_INVALID_PARAM;
+    if (wire_len == 255) return atcp_rs_encode(rs, data, len, output);
+    uint8_t full[255];
+    atcp_status_t rc = atcp_rs_encode(rs, data, len, full);
+    if (rc != ATCP_OK) return rc;
+    int keep = wire_len - rs->nsym;
+    memcpy(output, full, (size_t)keep);
+    memcpy(output + keep, full + 255 - rs->nsym, (size_t)rs->nsym);
     return ATCP_OK;
 }

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <limits.h>
 
 #include "coding/reed_solomon.h"
 #include "coding/gf256.h"
@@ -147,8 +148,7 @@ int main(void)
         {
             uint8_t codeword[255];
             s = atcp_rs_encode(&rs, NULL, 0, codeword);
-            /* Might succeed with empty payload or return error — just don't crash */
-            printf("  RS encode len=0: status=%d\n", s);
+            TEST_ASSERT(s == ATCP_ERR_INVALID_PARAM, "empty block rejected");
         }
 
         /* 5b: Exactly 206 bytes (single block max with length prefix) */
@@ -199,5 +199,39 @@ int main(void)
         }
     }
 
+    printf("--- Test 6: compare against scalar polynomial evaluation ---\n");
+    {
+        uint8_t word[255], data[255], synd[255], decoded[255];
+        uint32_t state = 0x31415926u;
+        int len;
+        for (int parity = 1; parity <= 253; parity++) {
+            TEST_ASSERT(atcp_rs_init(&rs, parity) == ATCP_OK, "usable parity size");
+            for (int i = 0; i < 255; i++) {
+                state = state * 1664525u + 1013904223u;
+                data[i] = (uint8_t)(state >> 24);
+            }
+            gf256_rs_syndromes(data, parity, synd);
+            for (int i = 0; i < parity; i++)
+                TEST_ASSERT(synd[i] == gf256_poly_eval(data, 255, gf256_pow(2, i)),
+                            "all syndromes agree with Horner evaluation");
+            int n = 254 - parity;
+            TEST_ASSERT(atcp_rs_encode(&rs, data, n, word) == ATCP_OK && word[0] == n &&
+                        memcmp(data, word + 1, (size_t)n) == 0, "systematic payload");
+            for (int i = 0; i < parity; i++)
+                TEST_ASSERT(gf256_poly_eval(word, 255, gf256_pow(2, i)) == 0,
+                            "encoded word has the required roots");
+            int count = parity / 2;
+            if (count > 4 && parity != 253 && parity != 210 && parity != 48) count = 4;
+            for (int k = 0; k < count; k++)
+                word[(k * 73 + parity) % 255] ^= (uint8_t)(k + 1);
+            TEST_ASSERT(atcp_rs_decode(&rs, word, decoded, &len) == ATCP_OK &&
+                        len == n && memcmp(data, decoded, (size_t)n) == 0, "correctable word");
+        }
+        TEST_ASSERT(atcp_rs_encode_blocks(&rs, data, INT_MAX, word, &len) == ATCP_ERR_BUFFER_FULL,
+                    "reject encoded length overflow before access");
+        TEST_ASSERT(atcp_rs_decode_blocks(&rs, word, -255, decoded, &len) == ATCP_ERR_INVALID_PARAM,
+                    "reject negative length");
+        TEST_ASSERT(atcp_rs_init(&rs, 254) == ATCP_ERR_INVALID_PARAM, "require room for length and data");
+    }
     TEST_SUMMARY();
 }
