@@ -158,7 +158,7 @@
         </Border>
         <Grid>
             <TabControl x:Name="MainTabs" SelectionChanged="TabChanged">
-                <TabItem Tag="&#xE8AB;" AutomationProperties.Name="收发工作台">
+                <TabItem Tag="&#xE8AB;" AutomationProperties.Name="收发工作台" ToolTip="收发工作台  Ctrl + 1">
                     <TabItem.Header>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="收发工作台" VerticalAlignment="Center"/>
@@ -174,7 +174,7 @@
                     <TabItem.Header>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="链路监控" VerticalAlignment="Center"/>
-                            <Button x:Name="PopMonitor" Style="{StaticResource PopOut}" Click="OpenMonitor"
+                            <Button x:Name="PopMonitor" Style="{StaticResource PopOut}"
                                     ToolTip="在独立窗口打开链路监控  Ctrl + 2" AutomationProperties.Name="独立打开链路监控"/>
                         </StackPanel>
                     </TabItem.Header>
@@ -184,7 +184,7 @@
                     <TabItem.Header>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="信道与频谱" VerticalAlignment="Center"/>
-                            <Button x:Name="PopChannel" Style="{StaticResource PopOut}" Click="OpenChannel"
+                            <Button x:Name="PopChannel" Style="{StaticResource PopOut}"
                                     ToolTip="在独立窗口打开信道与频谱  Ctrl + 3" AutomationProperties.Name="独立打开信道与频谱"/>
                         </StackPanel>
                     </TabItem.Header>

@@ -65,8 +65,8 @@ public sealed class EndpointMetrics(bool upper) : ObservableObject
     public string Throughput => Connected ? $"{Stats.ThroughputBps / 1000:F2} kbps" : "—";
     public string Data => Present ? $"{TransferViewModel.FormatBytes(_snapshot.ReceivedBytes)}  ·  发 {_snapshot.AppSent} / 收 {_snapshot.AppReceived} 条" : "—";
     public string Frames => Present ? $"发 {Stats.FramesSent} / 收 {Stats.FramesReceived}  ·  重传 {Stats.RetransmitCount}  ·  丢 ACK {Stats.AckMissCount}" : "—";
-    public string Modulation => !Connected ? "—" : $"{Stats.QamOrderCurrent}-QAM  ·  实发 " +
-        (Diag.LastDataOrder > 0 ? $"{Diag.LastDataOrder} 阶" : "—") + $"  ·  聚合 ≤ {Diag.MaxCodewords}  ·  可发 {Diag.TxCredit}";
+    public string Modulation => !Connected ? "—" : $"{Stats.QamOrderCurrent}-QAM · 实发 " +
+        (Diag.LastDataOrder > 0 ? $"{Diag.LastDataOrder} 阶" : "—") + $" · 聚合 ≤ {Diag.MaxCodewords} · 可发 {Diag.TxCredit}";
     public string Decode => Present ? $"同步 {Diag.SyncFailures}  ·  数据 {Diag.DataFailures}  ·  控制 {Diag.ControlFailures}  ·  握手 {Diag.HandshakeFailures}" : "—";
     public string Timing => Present ? $"时钟 {Diag.ClockOffsetPpm:F1} ppm  ·  重连 {Stats.ReconnectCount} 次" : "—";
     public string Diagnostics => !Present ? "—" : Diag.LastError != 0 ? $"{(AtcpStatus)Diag.LastError}" :

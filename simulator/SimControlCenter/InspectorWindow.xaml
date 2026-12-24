@@ -5,6 +5,15 @@
         FontFamily="{StaticResource UiFont}" FontSize="13"
         Background="{StaticResource Canvas}" Foreground="{StaticResource Ink}"
         UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+    <Window.Resources>
+        <Style x:Key="WindowAction" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#213F59"/>
+            <Setter Property="BorderBrush" Value="#48667E"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Padding" Value="10,2"/>
+            <Setter Property="MinHeight" Value="29"/>
+        </Style>
+    </Window.Resources>
     <DockPanel Background="{StaticResource Canvas}">
         <Border DockPanel.Dock="Top" Background="{StaticResource Navy}" Padding="15,0" Height="48">
             <DockPanel>
@@ -15,8 +24,9 @@
                     <CheckBox x:Name="Pin" Content="置顶" Foreground="White" Margin="0,0,14,0"
                               IsChecked="{Binding Topmost, RelativeSource={RelativeSource AncestorType=Window}, Mode=TwoWay}"
                               ToolTip="保持这个窗口在其他窗口上方"/>
-                    <Button Content="主窗口" Click="GoToMain" Background="#213F59" BorderBrush="#48667E"
-                            MinHeight="29" Foreground="White" Padding="10,2" ToolTip="返回模拟器主窗口"/>
+                    <Button x:Name="OtherWindow" Style="{StaticResource WindowAction}" Margin="0,0,7,0"/>
+                    <Button Content="主窗口" Click="GoToMain" Style="{StaticResource WindowAction}"
+                            ToolTip="返回主窗口。按 Ctrl + 1 可直接回到收发工作台"/>
                 </StackPanel>
                 <TextBlock x:Name="Caption" Foreground="White" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center"/>
                 <Border Background="#254461" CornerRadius="5" Margin="13,0,10,0" Padding="8,3" VerticalAlignment="Center">
@@ -32,10 +42,11 @@
                         </TextBlock.Style>
                     </TextBlock>
                 </Border>
-                <TextBlock Foreground="#B6CBDB" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
-                           ToolTip="{Binding ProfileSummary}" FontSize="12" Margin="0,0,8,0">
-                    <Run Text="{Binding ChannelSummary, Mode=OneWay}"/><Run Text="   ·   "/><Run Text="{Binding ClockLabel, Mode=OneWay}"/>
-                </TextBlock>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" TextElement.Foreground="#B6CBDB"
+                            ToolTip="{Binding ProfileSummary}" TextElement.FontSize="12" Margin="0,0,8,0">
+                    <TextBlock Text="{Binding ChannelSummary}"/>
+                    <TextBlock x:Name="ClockSummary" Text="{Binding ClockLabel, StringFormat='   ·   {0}'}"/>
+                </StackPanel>
             </DockPanel>
         </Border>
         <ContentControl x:Name="Host" Margin="12" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>

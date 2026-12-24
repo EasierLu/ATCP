@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -88,7 +89,14 @@ public static partial class SelfTest
             encoder.Save(file);
         }
 
-        void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        static void Click(Button button) => button.Command.Execute(button.CommandParameter);
+
+        static void Navigate(Window host, Key key)
+        {
+            var binding = host.InputBindings.OfType<KeyBinding>()
+                .Single(b => b.Key == key && b.Modifiers == ModifierKeys.Control);
+            binding.Command.Execute(null);
+        }
 
         try
         {
@@ -125,16 +133,19 @@ public static partial class SelfTest
                     Layout(i, 930, 610, $"compact-{i}");
                     Layout(i, name: $"page-{i}");
                 }
-                Layout(0);
+                Layout(2);
                 Click(window.PopMonitor);
-                Click(window.PopChannel);
                 monitorWindow = window.MonitorWindow!;
+                Navigate(monitorWindow, Key.D3);
                 channelWindow = window.ChannelWindow!;
                 monitor = (MonitorView)monitorWindow.Page;
                 channel = (ChannelView)channelWindow.Page;
                 Check(monitorWindow.NeedsRefresh && channelWindow.NeedsRefresh &&
-                      monitor.DataContext == vm && channel.DataContext == vm && window.MainTabs.SelectedIndex == 0,
+                      monitor.DataContext == vm && channel.DataContext == vm && window.MainTabs.SelectedIndex == 2,
                     "独立窗口未共享会话或切换了主界面");
+                Navigate(channelWindow, Key.D1);
+                Check(window.MainTabs.SelectedIndex == 0, "独立窗口无法通过 Ctrl+1 返回收发工作台");
+                Layout(0);
                 channelWindow.ShowSettings.IsChecked = true;
                 channel.NoiseSlider.SetCurrentValue(Slider.ValueProperty, 41d);
                 Check(vm.SnrDb == 41 && window.ChannelPage.NoiseSlider.Value == 41, "独立窗口信噪比未同步");
@@ -301,12 +312,16 @@ public static partial class SelfTest
                 Check(channel.DlWave.ActualWidth > 190 && channel.UlSpectrum.ActualHeight >= 60 &&
                       monitor.Goodput.ActualWidth > 260, "独立窗口缩小时图表不可读");
                 monitorWindow.WindowState = WindowState.Minimized;
-                Click(window.PopMonitor);
+                Click(channelWindow.OtherWindow);
                 Check(monitorWindow == window.MonitorWindow && monitorWindow.NeedsRefresh, "未复用已最小化的监控窗口");
                 channelWindow.Close();
                 Check(window.ChannelWindow == null && vm.IsConnected && monitorWindow.NeedsRefresh, "关闭频谱影响其他窗口或会话");
-                Click(window.PopChannel);
+                Click(monitorWindow.OtherWindow);
                 Check(window.ChannelWindow != channelWindow && window.ChannelWindow!.IsVisible, "无法重新打开频谱窗口");
+                Navigate(window.ChannelWindow, Key.D2);
+                Navigate(window, Key.D3);
+                Check(monitorWindow == window.MonitorWindow && window.ChannelWindow.NeedsRefresh,
+                    "跨窗口快捷键打开了多个副本");
                 window.WindowState = WindowState.Normal;
                 window.RefreshPlots(includeInspectors: true);
                 var extra = (ChannelView)window.ChannelWindow.Page;

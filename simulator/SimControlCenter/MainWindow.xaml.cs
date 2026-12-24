@@ -18,7 +18,12 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         DataContext = _vm;
+        PopMonitor.Command = new RelayCommand(OpenMonitor);
+        PopChannel.Command = new RelayCommand(OpenChannel);
+        RegisterNavigation(this);
         _vm.ConfirmStop = ConfirmStop;
         _vm.FilesQueued += () =>
         {
@@ -84,7 +89,19 @@ public partial class MainWindow : Window
         if (channel is { Frozen: false }) channel.Refresh(_vm.ActiveRate, _downlink, _uplink);
     }
 
-    private void OpenMonitor(object sender, RoutedEventArgs e)
+    internal void RegisterNavigation(Window window)
+    {
+        // 弹窗取得焦点后，继续用同一组快捷键打开另一个窗口或回到工作台。
+        window.InputBindings.Add(new KeyBinding(new RelayCommand(() =>
+        {
+            MainTabs.SelectedIndex = 0;
+            if (window != this) InspectorWindow.BringForward(this);
+        }), Key.D1, ModifierKeys.Control));
+        window.InputBindings.Add(new KeyBinding(PopMonitor.Command, Key.D2, ModifierKeys.Control));
+        window.InputBindings.Add(new KeyBinding(PopChannel.Command, Key.D3, ModifierKeys.Control));
+    }
+
+    private void OpenMonitor()
     {
         if (MonitorWindow != null) { InspectorWindow.BringForward(MonitorWindow); return; }
         var view = new MonitorView();
@@ -94,7 +111,7 @@ public partial class MainWindow : Window
         view.Refresh(_vm);
     }
 
-    private void OpenChannel(object sender, RoutedEventArgs e)
+    private void OpenChannel()
     {
         if (ChannelWindow != null) { InspectorWindow.BringForward(ChannelWindow); return; }
         ChannelWindow = new InspectorWindow(this, new ChannelView(), "信道与频谱");
@@ -111,14 +128,10 @@ public partial class MainWindow : Window
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
-        if (Keyboard.Modifiers == ModifierKeys.Control)
+        if (e.Key == Key.L && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            switch (e.Key)
-            {
-                case Key.L: ToggleLog(this, e); e.Handled = true; break;
-                case Key.D2: OpenMonitor(this, e); e.Handled = true; break;
-                case Key.D3: OpenChannel(this, e); e.Handled = true; break;
-            }
+            ToggleLog(this, e);
+            e.Handled = true;
         }
         base.OnPreviewKeyDown(e);
     }

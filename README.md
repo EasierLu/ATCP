@@ -122,7 +122,8 @@ Files go to `received/` beside the application by default. Choose another folder
 | Main window shortcut | Action |
 | --- | --- |
 | `Ctrl+O` / `Ctrl+Shift+O` | Choose downlink / uplink files |
-| `Ctrl+2` / `Ctrl+3` | Open or focus the link monitor / spectrum window |
+| `Ctrl+1` | Return to the transfer workspace from any window |
+| `Ctrl+2` / `Ctrl+3` | Open or focus the link monitor / spectrum from any window |
 | `F5` / `Shift+F5` | Start / stop |
 | `Ctrl+L` | Toggle the searchable log |
 

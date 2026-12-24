@@ -14,15 +14,27 @@ public partial class InspectorWindow : Window
     {
         InitializeComponent();
         _main = main;
+        main.RegisterNavigation(this);
         DataContext = main.DataContext;
         Title = $"{caption} · ATCP";
         Caption.Text = caption;
         Host.Content = page;
+        var other = page is ChannelView ? main.PopMonitor : main.PopChannel;
+        OtherWindow.Content = page is ChannelView ? "链路监控" : "信道与频谱";
+        OtherWindow.Command = other.Command;
+        OtherWindow.ToolTip = other.ToolTip;
         if (page is ChannelView channel)
         {
             MinWidth = 556;
             ShowSettings.Visibility = Visibility.Visible;
             channel.ShowControls(false);
+            SizeChanged += (_, e) =>
+            {
+                bool compact = e.NewSize.Width < 690;
+                ClockSummary.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+                ShowSettings.Content = compact ? "参数" : "信道参数";
+                OtherWindow.Content = compact ? "监控" : "链路监控";
+            };
         }
     }
 
