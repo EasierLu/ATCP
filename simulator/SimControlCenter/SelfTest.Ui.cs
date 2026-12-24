@@ -204,7 +204,8 @@ public static partial class SelfTest
             dispatcher.Invoke(() =>
             {
                 string a = vm.Transfers[0].SavedPath, b = vm.Transfers[2].SavedPath;
-                Check(a != b && File.ReadAllText(a) == File.ReadAllText(b), "重发覆盖了已有文件");
+                Check(a != b && Path.GetFileName(a) == "recv_L_说明文档 (2).txt" && File.ReadAllText(a) == File.ReadAllText(b),
+                    "重发未生成独立的同名副本");
                 Check(window.TransferPage.FileList.Items[0] == vm.Transfers[0] && vm.ActiveCount == 0,
                     "历史记录未按最近加入的任务倒序显示");
                 Layout(0, name: "receipts");

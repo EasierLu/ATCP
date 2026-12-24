@@ -70,6 +70,7 @@ public static partial class SelfTest
 
             var large = Queue(sim.Downlink, new byte[128 * 1024], "cancel.bin");
             WaitFor(() => large.Progress.Received > 0, "压测期间开始传文件");
+            string partial = Directory.EnumerateFiles(dir, "*.part").Single();
             if (!large.SetPaused(true)) throw new InvalidOperationException("无法暂停");
             long paused = large.Progress.Submitted;
             const string message = "中文回显 🎧 / PR / FD";
@@ -94,6 +95,9 @@ public static partial class SelfTest
             var back = Queue(sim.Uplink, bytes, "next.bin");
             if (!large.Cancel()) throw new InvalidOperationException("取消失败");
             sim.SetTraffic(RoleMode.Interactive, 2040);
+            WaitFor(() => large.Progress.Finished, "对端确认取消");
+            if (large.Progress.Stage != TransferStage.Cancelled || File.Exists(partial))
+                throw new InvalidDataException("取消结束后仍有临时文件");
             WaitFor(() => next.Progress.Finished && back.Progress.Finished, "取消当前文件，跳过已消失的源文件，双向完成");
             CheckSaved(next, bytes);
             CheckSaved(back, bytes);
@@ -108,6 +112,14 @@ public static partial class SelfTest
             var recovered = Queue(sim.Downlink, [4], "retry.bin");
             WaitFor(() => recovered.Progress.Finished, "目录恢复后继续同方向发送");
             CheckSaved(recovered, [4]);
+            string longName = new string('文', 155) + "🎧超长文件名.bin";
+            var extended = Queue(sim.Downlink, [5], longName);
+            var duplicate = Queue(sim.Downlink, [6], longName);
+            WaitFor(() => duplicate.Progress.Finished, "超长文件名截断时保留扩展名，同名接收自动编号");
+            CheckSaved(extended, [5]);
+            CheckSaved(duplicate, [6]);
+            if (!extended.Progress.SavedPath.EndsWith("文.bin") || !duplicate.Progress.SavedPath.EndsWith("文 (2).bin"))
+                throw new InvalidDataException("长文件名或同名文件的保存路径异常");
             var u = up.GetSnapshot();
             var d = low.GetSnapshot();
             if (large.Progress.Stage != TransferStage.Cancelled || gone.Progress.Stage != TransferStage.Failed ||

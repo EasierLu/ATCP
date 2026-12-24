@@ -209,13 +209,19 @@ public sealed class FileRxState : IDisposable
     {
         if (!Verified || _tempPath == null || fileName != Path.GetFileName(fileName))
             throw new InvalidOperationException("接收文件尚未校验或目标名称无效");
-        string path = Path.Combine(Path.GetDirectoryName(_tempPath)!, fileName);
-        if (File.Exists(path))
-            path = Path.Combine(Path.GetDirectoryName(path)!,
-                $"{Path.GetFileNameWithoutExtension(path)}-{Guid.NewGuid():N}{Path.GetExtension(path)}");
-        File.Move(_tempPath, path);
-        _tempPath = null;
-        return path;
+        string dir = Path.GetDirectoryName(_tempPath)!;
+        string stem = Path.GetFileNameWithoutExtension(fileName), ext = Path.GetExtension(fileName);
+        for (int i = 1; ; i++)
+        {
+            // 重复发送的文件便于辨认。限制同一 tick 内顺序查找的次数，避免阻塞另一方向。
+            string candidate = i == 1 ? fileName : i <= 100 ? $"{stem} ({i}){ext}" : $"{stem}-{Guid.NewGuid():N}{ext}";
+            string path = Path.Combine(dir, candidate);
+            if (i <= 100 && (File.Exists(path) || Directory.Exists(path))) continue;
+            try { File.Move(_tempPath, path, overwrite: false); }
+            catch (IOException) when (i <= 100 && (File.Exists(path) || Directory.Exists(path))) { continue; }
+            _tempPath = null;
+            return path;
+        }
     }
 
     private void Finish()

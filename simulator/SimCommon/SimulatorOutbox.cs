@@ -41,13 +41,16 @@ public sealed class TransferTicket
         }
     }
 
-    public bool Cancel()
+    public bool Cancel() => Cancel("");
+
+    // 读取源文件失败也需要结束接收端已开始的临时文件。
+    internal bool Cancel(string error)
     {
         lock (_gate)
         {
             if (!_progress.CanCancel) return false;
             var stage = _progress.Stage == TransferStage.Queued ? TransferStage.Cancelled : TransferStage.Cancelling;
-            _progress = _progress with { Stage = stage, Paused = false };
+            _progress = _progress with { Stage = stage, Paused = false, Error = error };
             return true;
         }
     }
@@ -86,7 +89,7 @@ public sealed class TransferTicket
             var stage = savedPath == null ? _progress.Stage :
                 savedPath.Length == 0 ? TransferStage.Failed : TransferStage.Completed;
             _progress = _progress with { Received = received, Stage = stage, SavedPath = savedPath ?? "",
-                Paused = savedPath == null && _progress.Paused, Error = error };
+                Paused = savedPath == null && _progress.Paused, Error = savedPath == null ? _progress.Error : error };
         }
     }
 
@@ -220,6 +223,17 @@ public sealed class SimulatorOutbox
         if (!_inFlight.TryGetValue(id, out var ticket)) return;
         ticket.ReportReceipt(received, savedPath, error);
         if (savedPath != null) _inFlight.Remove(id);
+    }
+
+    internal void ReportCancellation(uint id)
+    {
+        if (_inFlight.TryGetValue(id, out var ticket)) FinishCancellation(ticket);
+    }
+
+    internal void FinishCancellation(TransferTicket ticket)
+    {
+        string error = ticket.Progress.Error;
+        Finish(ticket, error.Length == 0 ? TransferStage.Cancelled : TransferStage.Failed, error);
     }
 
     internal void EndSession()

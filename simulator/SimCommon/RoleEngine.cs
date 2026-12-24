@@ -369,6 +369,7 @@ public abstract class RoleEngine : IDisposable
                     _fileRx.ClearCurrent();
                     _fileRxSavedPath = "";
                 }
+                PeerOutbox?.ReportCancellation(id);
                 break;
         }
     }
@@ -411,34 +412,44 @@ public abstract class RoleEngine : IDisposable
         if (progress.Paused) return false;
         if (progress.Stage is TransferStage.Cancelling or TransferStage.Failed)
         {
+            // 已提交的数据可能仍在途。让对端先处理取消记录并清理临时文件，再把任务置为结束。
             if (progress.Stage == TransferStage.Cancelling && _fileSubmitted > 0)
             {
                 SimFrame.WriteHeader(_fileSendBuf, RecordKind.FileCancel, ticket.Id, 0);
                 if (!Send(_fileSendBuf, SimFrame.HeaderBytes)) return true;
             }
+            if (progress.Stage == TransferStage.Cancelling)
+            {
+                if (_fileSubmitted == 0 || PeerOutbox == null) Outbox.FinishCancellation(ticket);
+                if (progress.Error.Length == 0) Log($"[{Role}] 取消发送 {ticket.Name}");
+            }
             _fileTx.ClearCurrent();
             _pendingBytes = 0;
             _fileSubmitted = 0;
             _ticket = null;
-            if (progress.Stage == TransferStage.Cancelling)
-            {
-                Outbox.Finish(ticket, TransferStage.Cancelled);
-                Log($"[{Role}] 已取消 {ticket.Name}");
-            }
             return true;
         }
 
-        if (_fileTx.Hashing)
+        try
         {
-            _fileTx.HashStep();
-            ticket.Hashed(_fileTx.HashedBytes, _fileTx.FileLength);
-            if (_fileTx.Hashing) return true;
+            if (_fileTx.Hashing)
+            {
+                _fileTx.HashStep();
+                ticket.Hashed(_fileTx.HashedBytes, _fileTx.FileLength);
+                if (_fileTx.Hashing) return true;
+            }
+            if (_pendingBytes == 0)
+            {
+                int n = _fileTx.ReadChunk(_fileSendBuf.AsSpan(SimFrame.HeaderBytes));
+                SimFrame.WriteHeader(_fileSendBuf, RecordKind.FileData, ticket.Id, n);
+                _pendingBytes = n + SimFrame.HeaderBytes;
+            }
         }
-        if (_pendingBytes == 0)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            int n = _fileTx.ReadChunk(_fileSendBuf.AsSpan(SimFrame.HeaderBytes));
-            SimFrame.WriteHeader(_fileSendBuf, RecordKind.FileData, ticket.Id, n);
-            _pendingBytes = n + SimFrame.HeaderBytes;
+            ticket.Cancel($"读取源文件失败，{ex.Message}");
+            Log($"[{Role}] 读取 {ticket.Name} 失败，{ex.Message}");
+            return true;
         }
         lock (ticket.SubmissionGate)
         {
@@ -497,9 +508,15 @@ public abstract class RoleEngine : IDisposable
     private static string MakeSafeName(string name)
     {
         foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
-        if (name.Length > 160)
-            name = name[..(char.IsHighSurrogate(name[159]) ? 159 : 160)];
         name = name.TrimEnd(' ', '.');
+        if (name.Length > 160)
+        {
+            string ext = Path.GetExtension(name);
+            if (ext.Length > 32) ext = "";
+            int length = 160 - ext.Length;
+            if (char.IsHighSurrogate(name[length - 1])) length--;
+            name = name[..length].TrimEnd(' ', '.') + ext;
+        }
         return name.Length == 0 ? "file.bin" : name;
     }
 
